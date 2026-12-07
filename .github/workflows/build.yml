@@ -29,18 +29,36 @@ jobs:
           set +e
           export KIVY_NO_CONSOLELOG=1
           export KIVY_LOG_LEVEL=critical
+          date -u
           timeout 40m pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1
           code=$?
-          if [ $code -ne 0 ]; then
-            tail -n 25 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
-            exit $code
+          date -u
+          echo "exit_code=$code"
+          wc -l build.log
+          echo "=== last Traceback block ==="
+          awk '/Traceback \(most recent call last\)/{n=NR} END{print n}' build.log > /tmp/tb_line
+          TB=$(cat /tmp/tb_line)
+          if [ -n "$TB" ]; then
+            tail -n +"$TB" build.log | head -n 80 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
           fi
-          ls -la dist/
+          echo "=== error-ish lines ==="
+          grep -n -E -i "error|exception|traceback|died|timed out|killed" build.log | tail -n 30 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+          echo "=== tail ==="
+          tail -n 20 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+          exit $code
       - name: Upload EXE
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: DocumentAnonymizer-exe
           path: dist/DocumentAnonymizer.exe
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
   build-android:
     name: Build Android APK
