@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          pyinstaller --noconfirm --onefile --windowed --name DocumentAnonymizer main.py > build.log 2>&1
+          pyinstaller --noconfirm --onefile --windowed --noupx --name DocumentAnonymizer main.py > build.log 2>&1
           code=$?
           if [ $code -ne 0 ]; then
             tail -n 25 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
@@ -78,8 +78,8 @@ jobs:
           buildozer android debug > build.log 2>&1
           code=$?
           if [ $code -ne 0 ]; then
-            grep -iE "error|failed|exception|traceback|denied|not found" build.log | tail -n 18 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
-            tail -n 12 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::TAIL: $line"; done
+            grep -iE "error|failed|exception|traceback|denied" build.log | grep -v "Werror=" | tail -n 15 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 10 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::TAIL: $line"; done
             exit $code
           fi
           ls -la bin/
