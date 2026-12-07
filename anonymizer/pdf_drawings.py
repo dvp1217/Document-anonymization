@@ -112,7 +112,9 @@ def _bounds_of_segments(segments):
 def extract_ink_rects(input_path):
     """Генератор: (page_index, [(x, y, w, h), ...]) — чернильная векторная графика.
 
-    При любой ошибке возвращает пустые списки (запасной путь не должен падать).
+    Полноценный обход потока содержимого с учётом q/Q и cm: координаты
+    приводятся из сырого пользовательского пространства к отображаемому
+    кадру страницы (y-up). При любой ошибке — пустые списки.
     """
     try:
         from pypdf import PdfReader
@@ -123,9 +125,17 @@ def extract_ink_rects(input_path):
         reader = PdfReader(input_path)
     except Exception:
         return
+
+    from .pdf_text import point_raw_to_display
+    from .pdf_scrub import _mul
+
     for pno, page in enumerate(reader.pages):
         rects = []
         try:
+            rotation = int(page.get("/Rotate", 0) or 0) % 360
+            mb = page.mediabox
+            raw_w, raw_h = float(mb.right) - float(mb.left), float(mb.top) - float(mb.bottom)
+            mb_ox, mb_oy = float(mb.left), float(mb.bottom)
             contents = page.get_contents()
             if contents is None:
                 yield pno, rects
@@ -135,18 +145,14 @@ def extract_ink_rects(input_path):
             yield pno, rects
             continue
 
+        ictm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        stack = []
         cur_color = None
         segments = []
 
-        def flush(paint):
-            nonlocal segments
-            if paint:
-                bounds = _bounds_of_segments(segments)
-                if bounds is not None:
-                    x, y, w, h = bounds
-                    if w >= 1.5 and h >= 1.5:
-                        rects.append((x, y, w, h))
-            segments = []
+        def _pt(x, y):
+            return (ictm[0] * x + ictm[2] * y + ictm[4],
+                    ictm[1] * x + ictm[3] * y + ictm[5])
 
         for operands, operator in cs.operations:
             op = operator.decode("utf-8", "ignore") if isinstance(operator, bytes) else str(operator)
@@ -167,19 +173,54 @@ def extract_ink_rects(input_path):
                     cur_color = None
                 continue
             if op in ("CS", "cs"):
-                cur_color = None  # смена цветового пространства сбрасывает цвет
-                continue
-            if op == "Q":
-                flush(False)
                 cur_color = None
                 continue
-            if op in ("m", "l", "c", "v", "y"):
+            if op == "q":
+                stack.append(ictm)
+                continue
+            if op == "cm":
+                try:
+                    m = tuple(float(o) for o in operands[:6])
+                    ictm = _mul(ictm, m)
+                except Exception:
+                    pass
+                continue
+            if op == "Q":
+                if stack:
+                    ictm = stack.pop()
+                    cur_color = None
+                continue
+            if op == "m":
+                try:
+                    flat = [float(o) for o in operands]
+                    pt = _pt(flat[0], flat[1])
+                    segments.append(("m", [pt]))
+                except Exception:
+                    pass
+                continue
+            if op == "l":
+                try:
+                    flat = [float(o) for o in operands]
+                    segments.append(("l", [_pt(flat[0], flat[1])]))
+                except Exception:
+                    pass
+                continue
+            if op in ("c", "v", "y"):
                 try:
                     flat = [float(o) for o in operands]
                 except Exception:
                     continue
-                pts = [(flat[i], flat[i + 1]) for i in range(0, len(flat) - 1, 2)]
-                segments.append((op, pts))
+                if op == "c":
+                    pts = [_pt(flat[i], flat[i + 1]) for i in range(0, 6, 2)]
+                    segments.append(("c", pts))
+                elif op == "v":
+                    pts = [_pt(flat[0], flat[1]), _pt(flat[2], flat[3])]
+                    segments.append(("v", pts))
+                else:  # y
+                    pts = [_pt(flat[0], flat[1]), _pt(flat[2], flat[3])]
+                    segments.append(("y", pts))
+                # точные экстремумы по кривой считаем по контрольным точкам сегмента:
+                # для bbox достаточно сечения — используем _bounds_of_segments логику ниже
                 continue
             if op == "re":
                 try:
@@ -187,16 +228,37 @@ def extract_ink_rects(input_path):
                 except Exception:
                     continue
                 if _is_ink(cur_color):
-                    if w >= 1.5 and h >= 1.5:
-                        rects.append((x, y, w, h))
+                    corners = [_pt(x, y), _pt(x + w, y), _pt(x + w, y + h), _pt(x, y + h)]
+                    xs = [p[0] for p in corners]; ys = [p[1] for p in corners]
+                    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+                    if (x1 - x0) >= 1.5 and (y1 - y0) >= 1.5:
+                        corners2 = [point_raw_to_display((px + mb_ox, py + mb_oy), raw_w, raw_h, rotation)
+                                    for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+                        xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
+                        dx0, dy0 = min(xs2), min(ys2)
+                        rects.append((dx0, dy0, max(xs2) - dx0, max(ys2) - dy0))
                 continue
             if op in ("S", "s", "f", "F", "f*", "b", "B", "b*", "B*"):
-                flush(_is_ink(cur_color))
+                if _is_ink(cur_color):
+                    bounds = _bounds_of_segments(segments)
+                    if bounds is not None:
+                        x0, y0, w_b, h_b = bounds
+                        x1, y1 = x0 + w_b, y0 + h_b
+                        if w_b >= 1.5 and h_b >= 1.5:
+                            corners2 = [point_raw_to_display((px + mb_ox, py + mb_oy), raw_w, raw_h, rotation)
+                                        for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+                            xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
+                            dx0, dy0 = min(xs2), min(ys2)
+                            rects.append((dx0, dy0, max(xs2) - dx0, max(ys2) - dy0))
+                segments = []
                 continue
             if op == "n":
-                flush(False)  # путь построен, но не закрашен
+                segments = []
                 continue
-            if op in ("q", "cm", "BT", "ET", "Do"):
-                flush(False)
+            if op in ("BT", "ET", "Do", "W", "gs", "BDC", "EMC", "CS", "cs"):
+                # текст/вложенные объекты не разрывают текущий путь, но
+                # подстраховываемся от утечки состояния
+                if op == "W":
+                    pass
                 continue
         yield pno, rects

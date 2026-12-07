@@ -14,7 +14,7 @@ import re
 
 from .ai_engine import LocalAIEngine
 from .pdf_overlay import build_overlay_pdf
-from .pdf_text import extract_pages_info, rects_for_span, extract_pages_images_info
+from .pdf_text import extract_pages_info, rects_for_span, extract_pages_images_info, rect_display_to_raw
 from .pdf_drawings import extract_ink_rects
 
 
@@ -344,7 +344,22 @@ class PDFProcessor:
             # pypdf 7.x: мержить можно только страницу, привязанную к writer
             writer.add_page(page)
             if rects:
-                overlay_bytes = build_overlay_pdf(rects, w, h)
+                mb = page.mediabox
+                ox, oy = float(mb.left), float(mb.bottom)
+                raw_w, raw_h = float(mb.right) - ox, float(mb.top) - oy
+                rotation = int(page.get("/Rotate", 0) or 0) % 360
+                raw_rects = []
+                for (x, y, rw, rh) in rects:
+                    rx, ry, rrw, rrh = rect_display_to_raw((x, y, rw, rh), raw_w, raw_h, rotation)
+                    raw_rects.append((rx + ox, ry + oy, rrw, rrh))
+                # сначала выбрасываем сам текст из потоков содержимого,
+                # потом закрываем остаток белым оверлеем
+                try:
+                    from .pdf_scrub import scrub_text_outside_rects
+                    scrub_text_outside_rects(reader, writer.pages[pno], raw_rects)
+                except Exception:
+                    pass
+                overlay_bytes = build_overlay_pdf(raw_rects, raw_w, raw_h)
                 overlay_page = PdfReader(io.BytesIO(overlay_bytes)).pages[0]
                 writer.pages[pno].merge_page(overlay_page)
             if progress_callback:

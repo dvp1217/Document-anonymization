@@ -40,6 +40,25 @@ _FIO_INIT = re.compile(
 )
 # ФИО в скобках/через слэш (типично для подписей): /Иванов И.И./
 _FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
+# Разрядка символов в CAD-подобных PDF: «Д .Г .» вместо «Д.Г.»
+_SPACED_INITIALS = re.compile(
+    r"(?<![А-ЯЁA-Z])[А-ЯЁ](?:\s*\.\s*[А-ЯЁ]){1,3}\s*\.?"
+)
+# Слова-маркеры должностей в штампах (для поиска фамилии рядом)
+_MARKER_WORD = re.compile(
+    r"(?:ГИПП?|Разраб\.?|Проверил\w*|Н\s*\.\s*контр\w*|Н\.?контр\w*|"
+    r"главн\w*\s+инж\w*(?:\s+проекта)?|согласовал\w*|утвердил\w*)",
+    re.IGNORECASE,
+)
+# Слово с заглавной + строчные (как фамилия)
+_CAP_WORD = re.compile(r"\b[А-ЯЁ][а-яё]{2,}\b")
+# Слова, которые фамилией быть не могут (штампы/служебные)
+_SURNAME_GUARD = {
+    "общие", "данные", "формат", "лист", "листы", "стадия", "зам", "взаим",
+    "копия", "инв", "изм", "док", "таблица", "примечание", "расчет", "расчёт",
+    "комментарий", "примен", "коп", "подл", "взам", "добавление", "реконструкция",
+    "возведение", "технологические", "решения", "требования", "замечания",
+}
 # Фамилия рядом с короткой датой в ячейке подписи: «Старостенко 06.25»
 _SURNAME_DATE = re.compile(
     r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё.]{1,4})?[\s\u00a0]+\d{2}\.\d{2}(?:\.\d{2,4})?\b"
@@ -85,7 +104,7 @@ _FORMS = (
 )
 _ORG_QUOTED = re.compile(
     r"\b" + _FORMS + _WS +
-    r"(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\"|'[^'\n]{2,80}'|[А-ЯЁA-Z][^\n,;]{2,80})",
+    r"(?:«[^»]{2,80}»|\"[^\"]{2,80}\"|'[^']{2,80}'|[А-ЯЁA-Z][^\n,;]{2,80})",
     re.IGNORECASE,
 )
 _ORG_WORD = re.compile(
@@ -94,18 +113,23 @@ _ORG_WORD = re.compile(
 )
 # Имя организации целиком КАПСОМ в кавычках: «СОВЕТ ПРОЕКТИРОВЩИКОВ»
 _ORG_CAPS_QUOTED = re.compile(
-    r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-]{3,60}»"
-    r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-]{3,60}\""
+    r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-\r\n]{3,60}»"
+    r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-\r\n]{3,60}\""
+)
+# Название в кавычках в любом регистре: «Энергопрогресс» (вне правовой формы)
+_ORG_QUOTED_ANYCASE = re.compile(
+    r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[А-ЯЁA-Z][^»]{2,80}»"
+    r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[А-ЯЁA-Z][^\"]{2,80}\""
 )
 # «Филиал <Название>» — организация без правовой формы
 _ORG_FILIAL = re.compile(
-    r"\bфилиал\w*" + _WS + r"(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\"|[А-ЯЁA-Z][^\n,;]{2,80})",
+    r"\bфилиал\w*" + _WS + r"(?:«[^»]{2,80}»|\"[^\"]{2,80}\"|[А-ЯЁA-Z][^\n,;]{2,80})",
     re.IGNORECASE,
 )
 # «Название» после слов Организация/Компания/Предприятие
 _ORG_CONTEXT = re.compile(
     r"\b(?:организац\w*|компани\w*|предприяти\w*|учреждени\w*|фонд\w*|фирм\w*|завод\w*|фабрик\w*)"
-    r"[\s\u00a0]*(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\")",
+    r"[\s\u00a0]*(?:«[^»]{2,80}»|\"[^\"]{2,80}\")",
     re.IGNORECASE,
 )
 
@@ -140,20 +164,36 @@ _SIGNATURE = [
     re.compile(r"\bподписал\w*\b[^\n]{0,40}", re.IGNORECASE),
 ]
 
+# Электронная подпись: видимые реквизиты сертификата/штампа КЭП
+_EP_STAMP = re.compile(
+    r"(?:электронн\w+\s+подпис\w*|подписан\w*\s+[^\n]{0,80}"
+    r"|сертификат\w*\s*:?[^\n]{0,70}"
+    r"|серийн\w*\s+номер\w*[^\n]{0,50}"
+    r"|кем\s+выдан\w*[^\n]{0,70}"
+    r"|действител(?:ен|ьна)\s+до[^\n]{0,50}"
+    r"|владелец\w*\s+сертификата[^\n]{0,70}"
+    r"|ЭЦП[^\n]{0,50})",
+    re.IGNORECASE,
+)
+
 # Улицы: "ул. Ленина", "улица Ленина, д. 5", "пр. Мира"
 # Порядок важен: длинные формы первыми, иначе "ул" съест начало "улица".
 _STREET = re.compile(
     r"\b(?:улица|проспект|переулок|бульвар|набережная|площадь|шоссе|аллея|проезд|тупик|спуск|тракт|"
     r"микрорайон|посёлок|деревня|село|хутор|аул|кишлак|"
-    r"ул\.|пр-т|пр\.|пер\.|бул\.|наб\.|пл\.|мкр\.|пос\.|дер\.|ст\.|ш\.)"
-    r"[\s\u00a0]*[А-ЯЁA-Zа-яёa-z0-9\-]+(?:[\s\u00a0]+[А-ЯЁA-Zа-яёa-z0-9\-]+){0,3}"
-    r"(?:[\s\u00a0]*,?[\s\u00a0]*(?:(?:д\.|дом|кв\.|квартира|стр\.|корп\.|вл\.|владение)[\s\u00a0]*)?"
-    r"\d{1,4}[А-Яа-яA-Za-z]?(?:/\d{1,4}[А-Яа-яA-Za-z]?)?)?",
+    r"ул\s*\.|пр-т|пр\s*\.|пер\s*\.|бул\s*\.|наб\s*\.|пл\s*\.|мкр\s*\.|пос\s*\.|дер\s*\.|ст\s*\.|ш\s*\.)"
+    r"[\s\u00a0]*[А-ЯЁA-ZА-Яа-яёA-Za-z\-]{2,}(?:[\s\u00a0]+[А-ЯЁA-Zа-яёa-z0-9\-]+){0,3}"
+    r"(?:[\s\u00a0]*,?[\s\u00a0]*(?:(?:д\s*\.|дом|кв\s*\.|квартира|стр\s*\.|корп\s*\.|вл\s*\.|владение)[\s\u00a0]*)?"
+    r"\d{1,4}[\s\u00a0]?[А-Яа-яA-Za-z]?(?:[\s\u00a0]?/\s*[\s\u00a0]?\d{1,4}[А-Яа-яA-Za-z]?)?)?",
     re.IGNORECASE,
 )
 # Голый адрес без типа улицы: «по Зорге, 81а» (номер дома до 3 цифр, чтобы не ловить годы)
 _STREET_PO = re.compile(
-    r"\bпо[\s\u00a0]+[А-ЯЁ][а-яё]{2,}[\s\u00a0]*,?[\s\u00a0]*\d{1,3}[А-Яа-я]?(?:/\d{1,3}[А-Яа-я]?)?\b"
+    r"\bпо[\s\u00a0]+[А-ЯЁ][а-яё]{2,}[\s\u00a0]*,?[\s\u00a0]*\d{1,3}[\s\u00a0]?[А-Яа-я]?(?:[\s\u00a0]?/[\s\u00a0]?\d{1,3}[А-Яа-я]?)?\b"
+)
+# Адрес «Улица, дом[литера]» без типа улицы: «Зорге, 60а», «Зорге,81а» (CAD)
+_STREET_BARE = re.compile(
+    r"\b[А-ЯЁ][а-яё]{2,}\s*,\s*\d{1,4}\s*[А-Яа-я]?\b"
 )
 
 
@@ -200,15 +240,20 @@ def detect_entities(text: str, enabled_types=None) -> list:
 
     # --- Организации ---
     if "org" in enabled_types:
-        for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_FILIAL, _ORG_CAPS_QUOTED, _ORG_CONTEXT):
+        for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_FILIAL, _ORG_CAPS_QUOTED, _ORG_CONTEXT, _ORG_QUOTED_ANYCASE):
             for m in pat.finditer(text):
                 add(m.group(0), "org", m.start(), m.end(), 0.95)
 
-    # --- Подписи ---
-    if "signature" in enabled_types:
+    # --- Подписи (+ электронная подпись КЭП, если включена галочка) ---
+    if "signature" in enabled_types or "epk" in enabled_types:
         for pat in _SIGNATURE:
+            if pat is None:
+                continue
             for m in pat.finditer(text):
                 add(m.group(0), "signature", m.start(), m.end(), 0.9)
+    if "epk" in enabled_types:
+        for m in _EP_STAMP.finditer(text):
+            add(m.group(0), "epk", m.start(), m.end(), 0.9)
 
     # --- Улицы ---
     if "street" in enabled_types:
@@ -218,6 +263,10 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if _overlaps(m.start(), m.end(), entities):
                 continue
             add(m.group(0), "street", m.start(), m.end(), 0.85)
+        for m in _STREET_BARE.finditer(text):
+            if _overlaps(m.start(), m.end(), entities):
+                continue
+            add(m.group(0), "street", m.start(), m.end(), 0.7)
 
     # --- ФИО ---
     if "fio" in enabled_types:
@@ -255,6 +304,37 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if len(words_list) < 2:
                 continue
             add(t, "fio", s, e, 0.8)
+        # Разряженные инициалы CAD: «Д .Г .» / «Д . Г.»
+        for m in _SPACED_INITIALS.finditer(text):
+            t = m.group(0).strip()
+            if len(t) >= 3:
+                add(t, "fio", m.start(), m.end(), 0.75)
+        # Фамилия рядом со словом-маркером должности (та же строка, ±2 слова):
+        # «Хусаинов ГИП», «Разраб. Савельева», «ГИП Хусаинов»
+        _WIN = 40     # окно поиска слова (символов)
+        _START = 15   # слово должно начинаться/заканчиваться в пределах 15 символов от маркера
+        for mk in _MARKER_WORD.finditer(text):
+            before_start = max(0, mk.start() - _WIN)
+            before = text[before_start: mk.start()]
+            after = text[mk.end(): mk.end() + _WIN]
+            cand = []
+            bl = list(_CAP_WORD.finditer(before))
+            bl = [m for m in bl if m.end() >= len(before) - _START]
+            if bl:
+                m_last = bl[-1]
+                cand.append((m_last.group(0), before_start + m_last.start()))
+            ar = list(_CAP_WORD.finditer(after))
+            ar = [m for m in ar if m.start() <= _START]
+            if ar:
+                m_first = ar[0]
+                cand.append((m_first.group(0), mk.end() + m_first.start()))
+            for w, off in cand:
+                low = w.lower()
+                if low in STOP_WORDS or low in _SURNAME_GUARD:
+                    continue
+                if _MARKER_WORD.fullmatch(w):
+                    continue
+                add(w, "fio", off, off + len(w), 0.72)
         # Должность-маркер (Разраб./Проверил/ГИП/…) + голые инициалы — только инициалы,
         # которые не покрылись полными ФИО-правилами (напр. «Главный инж.: … Д.Г»)
         for mk in _TITLE_MARKER.finditer(text):
@@ -287,8 +367,11 @@ def detect_entities(text: str, enabled_types=None) -> list:
                 continue
             parts = []
             for w in c.split():
-                if len(w) >= 5:
+                lw = len(w)
+                if lw >= 6:
                     parts.append(re.escape(w[:-2]) + r"[а-яё]{0,6}")
+                elif lw == 5:
+                    parts.append(re.escape(w[:-1]) + r"[а-яё]{0,3}")
                 else:
                     parts.append(re.escape(w))
             try:
@@ -300,6 +383,73 @@ def detect_entities(text: str, enabled_types=None) -> list:
                 if _overlaps(m.start(), m.end(), entities):
                     continue
                 add(m.group(0), "city", m.start(), m.end(), 0.75)
+
+    # --- Расширение организации на следующие строки КАПСОМ (фирменный блок под логотипом) ---
+    _org_ext = re.compile(
+        r"^[^\S\n]*\n(?:[ \t]*[А-ЯЁA-Z][А-ЯЁA-Z0-9/«»()&\- ]{2,58}[ \t]*(?:\n|$)){1,2}"
+    )
+    _std_line = re.compile(
+        r"^(ГОСТ|СП|СНиП|СанПиН|ТУ|СТО|ВСН|ОСТ|ПНСТ|РД|ISO|DN|PN)\b", re.IGNORECASE)
+    extended = set()
+    for e in entities:
+        if e.type != "org":
+            continue
+        rest = text[e.end:e.end + 140]
+        m = _org_ext.match(rest)
+        if not m:
+            continue
+        seg = m.group(0)
+        lines = [l for l in seg.split("\n") if l.strip()]
+        if any(_std_line.match(l.strip()) for l in lines):
+            continue
+        new_end = e.end + len(seg)
+        # не задевать другие сущности
+        if any(not (new_end <= o.start or e.end >= o.end)
+               for o in entities if o is not e and o.start < new_end and o.end > e.end):
+            continue
+        e.end = new_end
+        e.text = text[e.start:e.end].strip()
+        extended.add(id(e))
+
+    # --- То же для текста без переносов строк (pypdfium2 не вставляет \n):
+    # продлеваем org-сущность на следующие токены ВЕСЬ КАПС (фирменный блок
+    # под логотипом, «ИНЖЕНЕРНЫЙ ЦЕНТР ЭНЕРГОПРОГРЕСС» и т.п.)
+    _tok = re.compile(r"[^\s]+")
+    _ws_only = re.compile(r"[ \t\xa0]*")
+    for e in entities:
+        if e.type != "org" or id(e) in extended:
+            continue
+        pos = e.end
+        absorbed = 0
+        new_end = e.end
+        for _ in range(8):
+            m_ws = _ws_only.match(text, pos)
+            pos = m_ws.end()
+            m = _tok.match(text, pos)
+            if not m:
+                break
+            tok = m.group(0)
+            letters = [c for c in tok if c.isalpha()]
+            all_caps = bool(letters) and all(c.isupper() for c in letters) and len(letters) >= 2
+            if not all_caps:
+                break
+            if absorbed + (m.end() - new_end) > 60:
+                break
+            pos = m.end()
+            absorbed = pos - e.end
+            new_end = pos
+        if new_end == e.end:
+            continue
+        # обрезаем хвостовые пробелы
+        seg = text[e.end:new_end]
+        lines = [l for l in seg.split("\n") if l.strip()]
+        if any(_std_line.match(l.strip()) for l in lines):
+            continue
+        if any(not (new_end <= o.start or e.end >= o.end)
+               for o in entities if o is not e and o.start < new_end and o.end > e.end):
+            continue
+        e.end = new_end
+        e.text = text[e.start:e.end].strip()
 
     entities.sort(key=lambda e: e.start)
     return entities

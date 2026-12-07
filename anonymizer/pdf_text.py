@@ -19,6 +19,76 @@ __all__ = ["extract_pages_info", "rects_for_span", "extract_pages_images_info"]
 
 # ---------- pypdfium2 ----------
 
+def raw_dims(w_disp, h_disp, rotation):
+    """Сырые (mediabox) размеры по отображаемым и повороту."""
+    rot = int(rotation or 0) % 360
+    if rot in (90, 270):
+        return h_disp, w_disp
+    return w_disp, h_disp
+
+
+def rect_raw_to_display(rect, raw_w, raw_h, rotation):
+    """Сырой mediabox (y-up) -> отображаемый кадр (y-up), y от нижнего края."""
+    x, y, w, h = rect
+    rot = int(rotation or 0) % 360
+    if rot == 0:
+        return (x, y, w, h)
+    if rot == 90:
+        return (y, raw_w - (x + w), h, w)
+    if rot == 180:
+        return (raw_w - (x + w), raw_h - (y + h), w, h)
+    if rot == 270:
+        return (raw_h - (y + h), x, h, w)
+    return (x, y, w, h)
+
+
+def point_raw_to_display(pt, raw_w, raw_h, rotation):
+    """Точка сырого mediabox -> отображаемый кадр (y-up)."""
+    x, y = pt
+    rot = int(rotation or 0) % 360
+    if rot == 0:
+        return (x, y)
+    if rot == 90:
+        return (y, raw_w - x)
+    if rot == 180:
+        return (raw_w - x, raw_h - y)
+    if rot == 270:
+        return (raw_h - y, x)
+    return (x, y)
+
+
+def rect_raw_to_display_points(rect, raw_w, raw_h, rotation):
+    """Прямоугольник сырого кадра -> отображаемый кадр (через 4 угла)."""
+    x, y, w, h = rect
+    corners = [point_raw_to_display(p, raw_w, raw_h, rotation)
+               for p in ((x, y), (x + w, y), (x + w, y + h), (x, y + h))]
+    xs = [p[0] for p in corners]
+    ys = [p[1] for p in corners]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def corners_raw_to_display(bbox, raw_w, raw_h, rotation):
+    """То же, но bbox в угловом формате (x0, y0, x1, y1) — как у items."""
+    x0, y0, x1, y1 = bbox
+    x, y, w, h = rect_raw_to_display((x0, y0, x1 - x0, y1 - y0), raw_w, raw_h, rotation)
+    return (x, y, x + w, y + h)
+
+
+def rect_display_to_raw(rect, raw_w, raw_h, rotation):
+    """Отображаемый кадр (y-up) -> сырой mediabox (y-up), для оверлея pypdf."""
+    x, y, w, h = rect
+    rot = int(rotation or 0) % 360
+    if rot == 0:
+        return (x, y, w, h)
+    if rot == 90:
+        return (raw_w - (y + h), x, h, w)
+    if rot == 180:
+        return (raw_w - (x + w), raw_h - (y + h), w, h)
+    if rot == 270:
+        return (y, raw_h - (x + w), h, w)
+    return (x, y, w, h)
+
+
 def _extract_pages_info_pdfium(input_path):
     import pypdfium2 as pdfium
     from pypdfium2 import raw as pdfium_c
@@ -28,13 +98,18 @@ def _extract_pages_info_pdfium(input_path):
         for pno in range(len(doc)):
             page = doc[pno]
             try:
-                w, h = page.get_width(), page.get_height()
+                w_d, h_d = page.get_width(), page.get_height()
+                rotation = page.get_rotation()
+                raw_w, raw_h = raw_dims(w_d, h_d, rotation)
                 tp = page.get_textpage()
                 try:
                     items, text = _chars_pdfium(tp, pdfium_c)
                 finally:
                     tp.close()
-                yield pno, items, text, w, h
+                for it in items:
+                    if it["bbox"] is not None:
+                        it["bbox"] = corners_raw_to_display(it["bbox"], raw_w, raw_h, rotation)
+                yield pno, items, text, w_d, h_d
             finally:
                 page.close()
     finally:
@@ -124,22 +199,62 @@ def _walk_images(layout):
     return rects
 
 
+def _extract_pages_images_info_pdfium(input_path):
+    """Изображения через pypdfium2 (быстро, C). bbox в координатах PDF (y снизу вверх)."""
+    import pypdfium2 as pdfium
+    from pypdfium2 import raw as pdfium_c
+
+    doc = pdfium.PdfDocument(input_path)
+    try:
+        for pno in range(len(doc)):
+            page = doc[pno]
+            try:
+                w_d, h_d = page.get_width(), page.get_height()
+                rotation = page.get_rotation()
+                raw_w, raw_h = raw_dims(w_d, h_d, rotation)
+                rects = []
+                for obj in page.get_objects():
+                    try:
+                        if pdfium_c.FPDFPageObj_GetType(obj.raw) != pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                            continue
+                        l, b, r, t = obj.get_bounds()
+                        l, b, r, t = min(l, r), min(b, t), max(l, r), max(b, t)
+                        if (r - l) >= 1.5 and (t - b) >= 1.5:
+                            rects.append(rect_raw_to_display((l, b, r - l, t - b), raw_w, raw_h, rotation))
+                    except Exception:
+                        continue
+                yield pno, rects
+            finally:
+                page.close()
+    finally:
+        doc.close()
+
+
 def extract_pages_images_info(input_path):
     """Генератор: (page_index, [(x, y, w, h), ...]) bbox всех изображений страницы.
 
-    Чистый Python (pdfminer.six) — для Android. Возвращает пустой список,
-    если изображения не найдены или страница не парсится.
+    Сначала pypdfium2 (быстро); при любой ошибке — pdfminer.six (Android без libpdfium).
     """
     try:
-        from pdfminer.high_level import extract_pages
-        from pdfminer.layout import LAParams
+        gen = _extract_pages_images_info_pdfium(input_path)
+        first = next(gen, None)
+        if first is None:
+            raise RuntimeError("пустой документ или ошибка pdfium")
     except Exception:
-        return
-    for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
         try:
-            yield pno, _walk_images(layout)
+            from pdfminer.high_level import extract_pages
+            from pdfminer.layout import LAParams
         except Exception:
-            yield pno, []
+            return
+        for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
+            try:
+                yield pno, _walk_images(layout)
+            except Exception:
+                yield pno, []
+        return
+
+    yield first
+    yield from gen
 
 
 # ---------- публичный API ----------
@@ -165,18 +280,43 @@ def extract_pages_info(input_path):
 
 
 def rects_for_span(items, start, end, pad=1.5):
-    """Объединить bbox символов span в построчные прямоугольники."""
-    by_line = {}
+    """Объединить bbox символов span в построчные прямоугольники.
+
+    Группировка геометрическая (по близости y-центра), а не по номеру строки:
+    во многих CAD-PDF на повёрнутых страницах PDFium выдаёт один «поток»
+    символов для нескольких визуальных строк (текст рисуется вертикальными
+    полосами), и группировка по line даёт гигантский прямоугольник через
+    полстраницы.
+    """
+    boxes = []
     for i in range(max(0, start), min(end, len(items))):
-        it = items[i]
-        if it["bbox"] is None:
-            continue
-        by_line.setdefault(it["line"], []).append(it["bbox"])
+        b = items[i]["bbox"]
+        if b is not None:
+            boxes.append(b)
+    if not boxes:
+        return []
+
+    boxes.sort(key=lambda b: (b[1] + b[3]) / 2.0)
+    clusters = []
+    cur = [boxes[0]]
+    cy = (boxes[0][1] + boxes[0][3]) / 2.0
+    for b in boxes[1:]:
+        byc = (b[1] + b[3]) / 2.0
+        tol = max(4.0, 0.6 * (b[3] - b[1]))
+        if abs(byc - cy) <= tol:
+            cur.append(b)
+            cy = sum((x[1] + x[3]) / 2.0 for x in cur) / len(cur)
+        else:
+            clusters.append(cur)
+            cur = [b]
+            cy = byc
+    clusters.append(cur)
+
     rects = []
-    for line, boxes in by_line.items():
-        x0 = min(b[0] for b in boxes) - pad
-        y0 = min(b[1] for b in boxes) - pad
-        x1 = max(b[2] for b in boxes) + pad
-        y1 = max(b[3] for b in boxes) + pad
+    for cl in clusters:
+        x0 = min(b[0] for b in cl) - pad
+        y0 = min(b[1] for b in cl) - pad
+        x1 = max(b[2] for b in cl) + pad
+        y1 = max(b[3] for b in cl) + pad
         rects.append((x0, y0, x1 - x0, y1 - y0))
     return rects
