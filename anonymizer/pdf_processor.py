@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """Обработка PDF: поиск сущностей и закрашивание белыми прямоугольниками.
 
-Backend 1 (основной, Windows/Linux): PyMuPDF (fitz) — точный поиск по тексту
-и нативные redaction-аннотации.
-Backend 2 (fallback, Android без PyMuPDF): pypdf + reportlab — оверлей
-белых прямоугольников поверх страниц. Чистый Python, работает везде.
+Backend 1 (основной, Windows/Linux): PyMuPDF — нативные redaction-аннотации.
+Backend 2 (Android, лучший): pypdfium2 — растеризация страниц в изображения
+и закрашивание белым; текст исчезает полностью (сильная анонимизация).
+Backend 3 (Android, запасной): pdfminer.six + pypdf — векторный оверлей.
 """
+import io
 import os
 
 from .ai_engine import LocalAIEngine
+from .pdf_overlay import build_overlay_pdf
+from .pdf_text import extract_pages_info, rects_for_span
 
 
 class PDFProcessor:
@@ -28,7 +31,11 @@ class PDFProcessor:
                 import fitz  # старые версии PyMuPDF
             return self._process_fitz(input_path, output_path, enabled_types, progress_callback)
         except ImportError:
-            return self._process_pypdf(input_path, output_path, enabled_types, progress_callback)
+            try:
+                import pypdfium2  # noqa: F401
+                return self._process_raster(input_path, output_path, enabled_types, progress_callback)
+            except Exception:
+                return self._process_fallback(input_path, output_path, enabled_types, progress_callback)
 
     # ---------- PyMuPDF ----------
     def _process_fitz(self, input_path, output_path, enabled_types, progress_callback):
@@ -43,11 +50,8 @@ class PDFProcessor:
             page = doc[pno]
             text = page.get_text("text")
             entities = self.engine.detect(text, enabled_types)
-            # Для каждой сущности ищем вхождения на странице и ставим redaction
             for ent in entities:
-                # ищем точный текст сущности
                 rects = page.search_for(ent.text)
-                # если не нашлось (переносы строк) — пробуем по словам
                 if not rects:
                     for word in ent.text.split():
                         if len(word) >= 4:
@@ -58,7 +62,6 @@ class PDFProcessor:
                     total_entities.append(ent)
             if progress_callback:
                 progress_callback(pno + 1, pages)
-            # применяем redaction на странице
             page.apply_redactions()
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         doc.save(output_path, garbage=4, deflate=True)
@@ -72,59 +75,93 @@ class PDFProcessor:
             "output": output_path,
         }
 
-    # ---------- pypdf fallback ----------
-    def _process_pypdf(self, input_path, output_path, enabled_types, progress_callback):
+    # ---------- Backend 2: pypdfium2 (растеризация, сильная анонимизация) ----------
+    def _process_raster(self, input_path, output_path, enabled_types, progress_callback, scale=200 / 72):
+        import pypdfium2 as pdfium
+        from PIL import ImageDraw
+
+        total = 0
+        summary = {}
+        page_info = {pno: (items, text, w, h)
+                     for pno, items, text, w, h in extract_pages_info(input_path)}
+
+        doc = pdfium.PdfDocument(input_path)
+        pages = len(doc)
+        images = []
+        for pno in range(pages):
+            items, text, w, h = page_info.get(pno, ([], "", 1, 1))
+            entities = self.engine.detect(text, enabled_types)
+            rects = []
+            for ent in entities:
+                rects.extend(rects_for_span(items, ent.start, ent.end))
+                total += 1
+                summary[ent.type] = summary.get(ent.type, 0) + 1
+
+            page = doc[pno]
+            bitmap = page.render(scale=scale)
+            img = bitmap.to_pil().convert("RGB")
+            if rects:
+                draw = ImageDraw.Draw(img)
+                sx = img.width / max(w, 1)
+                sy = img.height / max(h, 1)
+                for (x, y, rw, rh) in rects:
+                    # PDF y (снизу вверх) -> PIL y (сверху вниз)
+                    top = img.height - (y + rh) * sy
+                    draw.rectangle([x * sx, top, (x + rw) * sx, top + rh * sy],
+                                   fill=(255, 255, 255))
+            images.append(img)
+            if progress_callback:
+                progress_callback(pno + 1, pages)
+        doc.close()
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        if images:
+            images[0].save(output_path, "PDF", save_all=True, append_images=images[1:])
+        return {
+            "pages": pages,
+            "redacted": total,
+            "summary": summary,
+            "backend": "pypdfium2 (изображения, текст удалён)",
+            "output": output_path,
+        }
+
+    # ---------- fallback: pdfminer.six + pypdf ----------
+    def _process_fallback(self, input_path, output_path, enabled_types, progress_callback):
         from pypdf import PdfReader, PdfWriter
-        from reportlab.pdfgen import canvas
-        from reportlab.lib.pagesizes import letter
-        import io
 
         reader = PdfReader(input_path)
         writer = PdfWriter()
         total = 0
         summary = {}
         pages = len(reader.pages)
+
+        # pdfminer обрабатывает документ целиком — собираем инфо по страницам
+        page_info = {}
+        for pno, items, text, w, h in extract_pages_info(input_path):
+            page_info[pno] = (items, text, w, h)
+
         for pno, page in enumerate(reader.pages):
-            try:
-                text = page.extract_text() or ""
-            except Exception:
-                text = ""
+            info = page_info.get(pno)
+            if info:
+                items, text, w, h = info
+            else:
+                items, text, w, h = [], "", float(page.mediabox.width), float(page.mediabox.height)
+
             entities = self.engine.detect(text, enabled_types)
-            total += len(entities)
-            for e in entities:
-                summary[e.type] = summary.get(e.type, 0) + 1
-            # Оверлей: белые прямоугольники в верхней части страницы
-            # (без точных координат PyMuPDF — грубая, но рабочая закраска
-            #  по строкам: ищем строки с сущностями и красим их области)
-            mediabox = page.mediabox
-            w = float(mediabox.width)
-            h = float(mediabox.height)
-            buf = io.BytesIO()
-            c = canvas.Canvas(buf, pagesize=(w, h))
-            c.setFillColorRGB(1, 1, 1)
-            # Простая эвристика: красим блоки по позициям сущностей в тексте
-            # (равномерно по высоте страницы) — fallback-режим
-            if entities:
-                lines = text.split("\n")
-                # находим строки с сущностями
-                hit_lines = []
-                for i, line in enumerate(lines):
-                    for e in entities:
-                        if e.text in line:
-                            hit_lines.append(i)
-                            break
-                line_h = 12
-                top = h - 50
-                for i in hit_lines[:50]:
-                    y = top - (i % 40) * line_h
-                    c.rect(40, y, w - 80, line_h, stroke=0, fill=1)
-            c.save()
-            buf.seek(0)
-            overlay = PdfReader(buf).pages[0]
-            page.merge_page(overlay)
+            rects = []
+            for ent in entities:
+                rects.extend(rects_for_span(items, ent.start, ent.end))
+                total += 1
+                summary[ent.type] = summary.get(ent.type, 0) + 1
+
+            # pypdf 7.x: мержить можно только страницу, привязанную к writer
             writer.add_page(page)
+            if rects:
+                overlay_bytes = build_overlay_pdf(rects, w, h)
+                overlay_page = PdfReader(io.BytesIO(overlay_bytes)).pages[0]
+                writer.pages[pno].merge_page(overlay_page)
             if progress_callback:
                 progress_callback(pno + 1, pages)
+
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, "wb") as f:
             writer.write(f)
@@ -132,7 +169,7 @@ class PDFProcessor:
             "pages": pages,
             "redacted": total,
             "summary": summary,
-            "backend": "pypdf+reportlab (fallback)",
+            "backend": "pdfminer.six+pypdf (fallback)",
             "output": output_path,
         }
 
@@ -150,12 +187,9 @@ class PDFProcessor:
             doc.close()
             return text[:max_chars]
         except ImportError:
-            from pypdf import PdfReader
-            reader = PdfReader(input_path)
             text = ""
-            for page in reader.pages:
-                try:
-                    text += (page.extract_text() or "") + "\n"
-                except Exception:
-                    pass
+            for pno, items, ptext, w, h in extract_pages_info(input_path):
+                text += ptext + "\n"
+                if len(text) >= max_chars:
+                    break
             return text[:max_chars]
