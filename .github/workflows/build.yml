@@ -30,10 +30,11 @@ jobs:
         run: |
           pip install -r requirements-ci.txt
           pip install pyinstaller==6.22.3
-          python -c "import kivy; print('::warning::KIVY@' + kivy.__file__)"
-          python -c "import pymupdf; print('::warning::PYMUPDF@' + pymupdf.__file__)"
-          python -c "import pypdfium2_raw, os; print('::warning::PDFIUM@' + os.path.dirname(pypdfium2_raw.__file__))"
-          python -c "import kivy_deps.sdl2, os; print('::warning::KIVY_SDL2@' + os.path.dirname(kivy_deps.sdl2.__file__) + ' dep_bins=' + repr(kivy_deps.sdl2.dep_bins))"
+          python -c "import kivy" || echo "::error::IMPORT-FAIL kivy"
+          python -c "import pymupdf" || echo "::error::IMPORT-FAIL pymupdf"
+          python -c "import pypdfium2_raw" || echo "::error::IMPORT-FAIL pypdfium2_raw"
+          python -c "import kivy_deps.sdl2; print('sdl2 dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
+          pip list 2>/dev/null | tr -d '\r' | grep -iE "kivy|pymupdf|pypdfium|pillow|pypdf|pdfminer|plyer" | while IFS= read -r line; do echo "::error::PIP: $line"; done
       - name: Build EXE
         shell: bash
         run: |
