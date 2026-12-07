@@ -10,10 +10,55 @@ Backend 3 (Android, основной/запасной): pdfminer.six + pypdf,
 """
 import io
 import os
+import re
 
 from .ai_engine import LocalAIEngine
 from .pdf_overlay import build_overlay_pdf
-from .pdf_text import extract_pages_info, rects_for_span
+from .pdf_text import extract_pages_info, rects_for_span, extract_pages_images_info
+from .pdf_drawings import extract_ink_rects
+
+
+def _is_ink_color(col):
+    """Похоже ли на чернила (синяя/фиолетовая ручка), а не на чёрную печать/таблицу."""
+    if not col:
+        return False
+    try:
+        r, g, b = col[:3]
+    except Exception:
+        return False
+    return (b - max(r, g)) >= 0.10 and b >= 0.25 and r <= 0.75
+
+
+def _graphics_rects(page):
+    """Ключевые графические элементы (эмблемы, подписи-чёрнила) на странице."""
+    rects = []
+    try:
+        for info in page.get_image_info():
+            bbox = info.get("bbox") if isinstance(info, dict) else None
+            if not bbox:
+                continue
+            try:
+                import pymupdf as fitz
+                r = fitz.Rect(bbox)
+            except Exception:
+                continue
+            if r.width >= 2 and r.height >= 2:
+                rects.append(r)
+    except Exception:
+        pass
+    try:
+        for d in page.get_drawings():
+            if _is_ink_color(d.get("color")) or _is_ink_color(d.get("fill")):
+                try:
+                    import pymupdf as fitz
+                    r = fitz.Rect(d.get("rect"))
+                except Exception:
+                    continue
+                if r.width > 1.5 and r.height > 1.5:
+                    rects.append(r)
+    except Exception:
+        pass
+    return rects
 
 
 class PDFProcessor:
@@ -51,31 +96,52 @@ class PDFProcessor:
         doc = fitz.open(input_path)
         total_entities = []
         pages = len(doc)
+        graphics_total = 0
+        graphics_on = not enabled_types or "graphics" in enabled_types
         for pno in range(pages):
             page = doc[pno]
             text = page.get_text("text")
             entities = self.engine.detect(text, enabled_types)
             for ent in entities:
-                rects = page.search_for(ent.text)
+                needle = re.sub(r"\s+", " ", ent.text).strip()
+                rects = page.search_for(needle)
                 if not rects:
-                    for word in ent.text.split():
+                    for part in re.split(r"\n+", ent.text):
+                        part = re.sub(r"\s+", " ", part).strip()
+                        if len(part) >= 2:
+                            rects += page.search_for(part)
+                if not rects:
+                    for word in needle.split():
                         if len(word) >= 4:
                             rects.extend(page.search_for(word))
                 for r in rects:
                     page.add_redact_annot(r, fill=(1, 1, 1))
                 if rects:
                     total_entities.append(ent)
+            # эмблемы/логотипы (изображения) и «чернильные» графические элементы
+            if graphics_on:
+                gfx = _graphics_rects(page)
+                for r in gfx:
+                    page.add_redact_annot(r, fill=(1, 1, 1))
+                graphics_total += len(gfx)
             if progress_callback:
                 progress_callback(pno + 1, pages)
-            page.apply_redactions()
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         doc.save(output_path, garbage=4, deflate=True)
         doc.close()
         from .detector import summarize
+        summary = summarize(total_entities)
+        if graphics_on and graphics_total:
+            summary["graphics"] = graphics_total
         return {
             "pages": pages,
             "redacted": len(total_entities),
-            "summary": summarize(total_entities),
+            "summary": summary,
             "backend": "PyMuPDF",
             "output": output_path,
         }
@@ -103,6 +169,19 @@ class PDFProcessor:
                 summary[ent.type] = summary.get(ent.type, 0) + 1
 
             page = doc[pno]
+            if enabled_types and "graphics" in enabled_types:
+                try:
+                    from pypdfium2 import raw as pdfium_c
+                    for obj in page.get_objects():
+                        try:
+                            if obj.get_type() == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                                l, b, r, t = obj.get_bounds()
+                                rects.append((min(l, r), min(b, t),
+                                              abs(r - l), abs(t - b)))
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
             bitmap = page.render(scale=scale)
             img = bitmap.to_pil().convert("RGB")
             if rects:
@@ -144,6 +223,27 @@ class PDFProcessor:
         for pno, items, text, w, h in extract_pages_info(input_path):
             page_info[pno] = (items, text, w, h)
 
+        graphics_on = not enabled_types or "graphics" in enabled_types
+        page_images = {}
+        page_ink = {}
+        if graphics_on:
+            try:
+                for pno2, img_rects in extract_pages_images_info(input_path):
+                    if img_rects:
+                        # небольшой запас по краям картинки
+                        page_images[pno2] = [(x - 2, y - 2, w + 4, h + 4)
+                                             for (x, y, w, h) in img_rects]
+            except Exception:
+                page_images = {}
+            try:
+                for pno2, ink_rects in extract_ink_rects(input_path):
+                    if ink_rects:
+                        # запас под толщину пера и сглаживание
+                        page_ink[pno2] = [(x - 2.5, y - 2.5, w + 5, h + 5)
+                                          for (x, y, w, h) in ink_rects]
+            except Exception:
+                page_ink = {}
+
         for pno, page in enumerate(reader.pages):
             info = page_info.get(pno)
             if info:
@@ -157,6 +257,11 @@ class PDFProcessor:
                 rects.extend(rects_for_span(items, ent.start, ent.end))
                 total += 1
                 summary[ent.type] = summary.get(ent.type, 0) + 1
+            if graphics_on:
+                gfx_rects = page_images.get(pno, []) + page_ink.get(pno, [])
+                rects.extend(gfx_rects)
+                if gfx_rects:
+                    summary["graphics"] = summary.get("graphics", 0) + len(gfx_rects)
 
             # pypdf 7.x: мержить можно только страницу, привязанную к writer
             writer.add_page(page)

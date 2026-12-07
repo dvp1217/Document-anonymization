@@ -40,21 +40,63 @@ _FIO_INIT = re.compile(
 )
 # ФИО в скобках/через слэш (типично для подписей): /Иванов И.И./
 _FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
+# Фамилия рядом с короткой датой в ячейке подписи: «Старостенко 06.25»
+_SURNAME_DATE = re.compile(
+    r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё.]{1,4})?[\s\u00a0]+\d{2}\.\d{2}(?:\.\d{2,4})?\b"
+)
 
-# Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом
+# Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом.
+# Длинные формулировки первыми; связь \s (включая переносы строк).
+_WS = r"[\s\u00a0]+"
+_MULTIWORD_FORMS = [
+    "общества с ограниченной ответственностью",
+    "общество с ограниченной ответственностью",
+    "открытого акционерного общества",
+    "открытое акционерное общество",
+    "закрытого акционерного общества",
+    "закрытое акционерное общество",
+    "публичного акционерного общества",
+    "публичное акционерное общество",
+    "акционерное общество",
+    "некоммерческая организация",
+    "некоммерческое партнерство",
+    "обществом с ограниченной ответственностью",
+    "открытым акционерным обществом",
+    "закрытым акционерным обществом",
+    "публичным акционерным обществом",
+    "акционерным обществом",
+    "некоммерческой организацией",
+    "некоммерческим партнерством",
+]
+_SHORT_FORMS = ("ООО|АО|ПАО|ЗАО|ОАО|НАО|ИП|НКО|АНО|ГБУ|МБУ|МУП|ГУП|ФГУП|ФБУ|ФГБУ|ФАО|ФГУ|ФГБОУ|ФГАОУ|МКУ|ГКУ|КФХ|ТСЖ|ТСН|АСРО|СРО|НП")
+_FORMS = (
+    "(?:"
+    + "|".join(_WS.join(re.escape(word) for word in w.split()) for w in _MULTIWORD_FORMS)
+    + "|" + _SHORT_FORMS + ")"
+)
 _ORG_QUOTED = re.compile(
-    r"\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|НКО|АНО|ГБУ|МУП|ГУП|ФГУП|ФБУ|ФГБУ|ФАО|ФГУ|ФГБОУ|ФГАОУ)\s*"
-    r"(?:«[^»\n]{2,80}»|\"[^\"]{2,80}\"|'[^'\n]{2,80}'|[А-ЯЁA-Z][^\n,;]{2,80})",
+    r"\b" + _FORMS + _WS +
+    r"(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\"|'[^'\n]{2,80}'|[А-ЯЁA-Z][^\n,;]{2,80})",
     re.IGNORECASE,
 )
 _ORG_WORD = re.compile(
-    r"\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|НКО|АНО|ГБУ|МУП|ГУП|ФГУП|ФБУ|ФГБУ|ФАО|ФГУ|ФГБОУ|ФГАОУ)"
-    r"\s+[А-ЯЁA-Z][А-Яа-яЁёA-Za-z0-9\s\-]{1,60}",
+    r"\b" + _FORMS + _WS + r"[А-ЯЁA-Z][А-Яа-яЁёA-Za-z0-9\s\-«»]{1,60}",
+    re.IGNORECASE,
+)
+# Имя организации целиком КАПСОМ в кавычках: «СОВЕТ ПРОЕКТИРОВЩИКОВ»
+_ORG_CAPS_QUOTED = re.compile(
+    r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-]{3,60}»"
+    r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-]{3,60}\""
+)
+# «Филиал <Название>» — организация без правовой формы
+_ORG_FILIAL = re.compile(
+    r"\bфилиал\w*" + _WS + r"(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\"|[А-ЯЁA-Z][^\n,;]{2,80})",
+    re.IGNORECASE,
 )
 # «Название» после слов Организация/Компания/Предприятие
 _ORG_CONTEXT = re.compile(
     r"\b(?:организац\w*|компани\w*|предприяти\w*|учреждени\w*|фонд\w*|фирм\w*|завод\w*|фабрик\w*)"
-    r"\s*(?:«[^»\n]{2,80}»|\"[^\"]{2,80}\")",
+    r"[\s\u00a0]*(?:«[^»\n]{2,80}»|\"[^\"\n]{2,80}\")",
     re.IGNORECASE,
 )
 
@@ -95,9 +137,14 @@ _STREET = re.compile(
     r"\b(?:улица|проспект|переулок|бульвар|набережная|площадь|шоссе|аллея|проезд|тупик|спуск|тракт|"
     r"микрорайон|посёлок|деревня|село|хутор|аул|кишлак|"
     r"ул\.|пр-т|пр\.|пер\.|бул\.|наб\.|пл\.|мкр\.|пос\.|дер\.|ст\.|ш\.)"
-    r"\s*[А-ЯЁA-Zа-яёa-z0-9\-]+(?:\s+[А-ЯЁA-Zа-яёa-z0-9\-]+){0,3}"
-    r"(?:,?\s*(?:д\.|дом|кв\.|квартира|стр\.|корп\.|вл\.|владение)\s*\d+[А-Яа-яA-Za-z]?)?",
+    r"[\s\u00a0]*[А-ЯЁA-Zа-яёa-z0-9\-]+(?:[\s\u00a0]+[А-ЯЁA-Zа-яёa-z0-9\-]+){0,3}"
+    r"(?:[\s\u00a0]*,?[\s\u00a0]*(?:(?:д\.|дом|кв\.|квартира|стр\.|корп\.|вл\.|владение)[\s\u00a0]*)?"
+    r"\d{1,4}[А-Яа-яA-Za-z]?(?:/\d{1,4}[А-Яа-яA-Za-z]?)?)?",
     re.IGNORECASE,
+)
+# Голый адрес без типа улицы: «по Зорге, 81а» (номер дома до 3 цифр, чтобы не ловить годы)
+_STREET_PO = re.compile(
+    r"\bпо[\s\u00a0]+[А-ЯЁ][а-яё]{2,}[\s\u00a0]*,?[\s\u00a0]*\d{1,3}[А-Яа-я]?(?:/\d{1,3}[А-Яа-я]?)?\b"
 )
 
 
@@ -144,7 +191,7 @@ def detect_entities(text: str, enabled_types=None) -> list:
 
     # --- Организации ---
     if "org" in enabled_types:
-        for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_CONTEXT):
+        for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_FILIAL, _ORG_CAPS_QUOTED, _ORG_CONTEXT):
             for m in pat.finditer(text):
                 add(m.group(0), "org", m.start(), m.end(), 0.95)
 
@@ -158,29 +205,15 @@ def detect_entities(text: str, enabled_types=None) -> list:
     if "street" in enabled_types:
         for m in _STREET.finditer(text):
             add(m.group(0), "street", m.start(), m.end(), 0.92)
-
-    # --- Города ---
-    if "city" in enabled_types:
-        for m in _CITY_PREFIX.finditer(text):
-            city = m.group(1).strip()
-            # обрезаем хвост после запятой/точки
-            city = re.split(r"[,;.]", city)[0].strip()
-            if len(city) >= 3 and not _is_stop(city):
-                add(city, "city", m.start(1), m.start(1) + len(city), 0.9)
-        # города по словарю (без префикса)
-        for city in CITIES:
-            c = city.strip()
-            if len(c) < 4:
+        for m in _STREET_PO.finditer(text):
+            if _overlaps(m.start(), m.end(), entities):
                 continue
-            for m in re.finditer(r"\b" + re.escape(c) + r"\b", text):
-                # не дублировать, если уже найден с префиксом
-                if _overlaps(m.start(), m.end(), entities):
-                    continue
-                # контекст: "в Москве", "г. Москва" уже покрыты; одиночные вхождения
-                add(m.group(0), "city", m.start(), m.end(), 0.75)
+            add(m.group(0), "street", m.start(), m.end(), 0.85)
 
     # --- ФИО ---
     if "fio" in enabled_types:
+        for m in _SURNAME_DATE.finditer(text):
+            add(m.group(0), "fio", m.start(), m.end(), 0.7)
         for m in _FIO_SLASH.finditer(text):
             inner = m.group(0).strip("/ ").strip()
             if len(inner) >= 4 and not _is_stop(inner):
@@ -213,6 +246,36 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if len(words_list) < 2:
                 continue
             add(t, "fio", s, e, 0.8)
+
+    # --- Города ---
+    if "city" in enabled_types:
+        for m in _CITY_PREFIX.finditer(text):
+            city = m.group(1).strip()
+            # обрезаем хвост после запятой/точки
+            city = re.split(r"[,;.]", city)[0].strip()
+            if len(city) >= 3 and not _is_stop(city):
+                add(city, "city", m.start(1), m.start(1) + len(city), 0.9)
+        # города по словарю (без префикса) — со склонением по основе слова:
+        # «Казань/Казани/Казанские», «Москва/Москве/Московской», «Нижний Новгород/Нижнем Новгороде»
+        for city in CITIES:
+            c = city.strip()
+            if len(c) < 4:
+                continue
+            parts = []
+            for w in c.split():
+                if len(w) >= 5:
+                    parts.append(re.escape(w[:-2]) + r"[а-яё]{0,6}")
+                else:
+                    parts.append(re.escape(w))
+            try:
+                pat = re.compile(r"\b" + r"[\s\u00a0]+".join(parts) + r"\b")
+            except Exception:
+                continue
+            for m in pat.finditer(text):
+                # не дублировать, если уже найден с префиксом
+                if _overlaps(m.start(), m.end(), entities):
+                    continue
+                add(m.group(0), "city", m.start(), m.end(), 0.75)
 
     entities.sort(key=lambda e: e.start)
     return entities

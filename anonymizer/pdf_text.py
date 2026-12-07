@@ -14,7 +14,7 @@ extract_pages_info — диспетчер: pdfium, при любой ошибк�
 text == ''.join(it['t']) — индексы текста совпадают с элементами.
 """
 
-__all__ = ["extract_pages_info", "rects_for_span"]
+__all__ = ["extract_pages_info", "rects_for_span", "extract_pages_images_info"]
 
 
 # ---------- pypdfium2 ----------
@@ -97,6 +97,49 @@ def _extract_pages_info_pdfminer(input_path):
     for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
         items, text = extract_page_chars(layout)
         yield pno, items, text, layout.width, layout.height
+
+
+def _walk_images(layout):
+    """Рекурсивно собрать LTImage из лэйаута (включая вложенные фигуры)."""
+    from pdfminer.layout import LTImage
+    rects = []
+
+    def walk(el):
+        try:
+            children = list(el)
+        except Exception:
+            return
+        for child in children:
+            if isinstance(child, LTImage):
+                try:
+                    x0, y0, x1, y1 = child.bbox
+                    if (x1 - x0) >= 2 and (y1 - y0) >= 2:
+                        rects.append((x0, y0, x1 - x0, y1 - y0))
+                except Exception:
+                    pass
+            else:
+                walk(child)
+
+    walk(layout)
+    return rects
+
+
+def extract_pages_images_info(input_path):
+    """Генератор: (page_index, [(x, y, w, h), ...]) bbox всех изображений страницы.
+
+    Чистый Python (pdfminer.six) — для Android. Возвращает пустой список,
+    если изображения не найдены или страница не парсится.
+    """
+    try:
+        from pdfminer.high_level import extract_pages
+        from pdfminer.layout import LAParams
+    except Exception:
+        return
+    for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
+        try:
+            yield pno, _walk_images(layout)
+        except Exception:
+            yield pno, []
 
 
 # ---------- публичный API ----------
