@@ -1,8 +1,10 @@
 Kivy==2.3.2
-PyMuPDF==2.2
+kivy-deps.sdl2==0.8.1; sys_platform == 'win32'
+kivy-deps.glew==0.3.2; sys_platform == 'win32'
+kivy-deps.angle==0.5.0; sys_platform == 'win32'
+PyMuPDF==1.28.2
 plyer==2.1.0
 pypdf==7.3.0
 pdfminer.six==20260107
 pypdfium2==5.15.2
 Pillow==13.0.0
-onnxruntime==1.32.0
