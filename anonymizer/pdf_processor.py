@@ -22,14 +22,20 @@ class PDFProcessor:
         if not os.path.exists(input_path):
             raise FileNotFoundError(input_path)
         try:
-            import fitz  # PyMuPDF
+            try:
+                import pymupdf as fitz
+            except ImportError:
+                import fitz  # старые версии PyMuPDF
             return self._process_fitz(input_path, output_path, enabled_types, progress_callback)
         except ImportError:
             return self._process_pypdf(input_path, output_path, enabled_types, progress_callback)
 
     # ---------- PyMuPDF ----------
     def _process_fitz(self, input_path, output_path, enabled_types, progress_callback):
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         doc = fitz.open(input_path)
         total_entities = []
         pages = len(doc)
@@ -133,7 +139,10 @@ class PDFProcessor:
     # ---------- превью текста ----------
     def preview_text(self, input_path, max_chars=5000):
         try:
-            import fitz
+            try:
+                import pymupdf as fitz
+            except ImportError:
+                import fitz
             doc = fitz.open(input_path)
             text = ""
             for page in doc:

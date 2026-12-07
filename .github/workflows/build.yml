@@ -24,7 +24,7 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller==6.22.3
       - name: Build EXE
-        run: pyinstaller --noconfirm --onefile --windowed --name DocumentAnonymizer --hidden-import fitz --hidden-import pymupdf --collect-all kivy main.py
+        run: pyinstaller --noconfirm --onefile --windowed --name DocumentAnonymizer main.py
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
@@ -45,7 +45,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk autoconf libtool pkg-config zlib1g-dev libncursesw5-dev cmake libffi-dev libssl-dev
       - name: Install buildozer
-        run: pip install buildozer==1.6.0 cython==3.3.2
+        run: pip install buildozer==1.6.0 cython==0.29.36
       - name: Build APK
         run: buildozer android debug
       - name: Upload APK
