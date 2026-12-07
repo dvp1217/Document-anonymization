@@ -14,7 +14,7 @@ android.package_name = org.anonymizer.documentanonymizer
 # minSdk 23 — под совпадающие теги колёс pypdfium2 (android_23_*)
 android.minapi = 23
 android.api = 34
-android.ndk = 25b
+android.ndk = 28c
 android.archs = arm64-v8a, armeabi-v7a
 android.accept_sdk_license = True
 # SDK предустановлено в CI (pre-seed): буилдозер не должен тянуть
