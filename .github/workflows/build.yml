@@ -28,13 +28,13 @@ jobs:
           }
       - name: Install deps
         run: |
-          pip install -r requirements-ci.txt
-          pip install pyinstaller==6.22.3
+          pip install --retries 5 --timeout 60 -r requirements-ci.txt
+          pip install --retries 5 --timeout 60 pyinstaller==6.22.3
           python -c "import kivy" || echo "::error::IMPORT-FAIL kivy"
           python -c "import pymupdf" || echo "::error::IMPORT-FAIL pymupdf"
           python -c "import pypdfium2_raw" || echo "::error::IMPORT-FAIL pypdfium2_raw"
           python -c "import kivy_deps.sdl2; print('sdl2 dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
-          pip list 2>/dev/null | tr -d '\r' | grep -iE "kivy|pymupdf|pypdfium|pillow|pypdf|pdfminer|plyer" | while IFS= read -r line; do echo "::error::PIP: $line"; done
+          (pip list 2>/dev/null | tr -d '\r' | grep -iE "kivy|pymupdf|pypdfium|pillow|pypdf|pdfminer|plyer" | while IFS= read -r line; do echo "::error::PIP: $line"; done) || true
       - name: Build EXE
         shell: bash
         run: |
