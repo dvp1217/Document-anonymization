@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.0 — обезличивание PDF локально.
+"""Document Anonymizer v1.0.1 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
@@ -24,15 +24,16 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.popup import Popup
-from kivy.uix.gridlayout import GridLayout
+from kivy.uix.scrollview import ScrollView
 from kivy.clock import Clock
+from kivy.metrics import dp
 from kivy.utils import platform
 
 from anonymizer.pdf_processor import PDFProcessor
 from anonymizer.ai_engine import LocalAIEngine
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -53,7 +54,6 @@ def base_save_dir():
     """Базовая папка по умолчанию для выбора файлов."""
     if platform == "android":
         try:
-            from kivy.utils import platform as _p  # noqa
             from plyer import storagepath
             d = storagepath.get_external_storage_dir() or storagepath.get_documents_dir()
             if d and os.path.isdir(d):
@@ -130,13 +130,185 @@ def share_file_android(content_uri, filename):
     context.startActivity(chooser)
 
 
+def _android_resolver_and_activity():
+    from jnius import autoclass
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    activity = PythonActivity.mActivity
+    return activity, activity.getContentResolver()
+
+
+def _android_display_name(uri):
+    """Имя файла для content:// URI (или None)."""
+    try:
+        activity, resolver = _android_resolver_and_activity()
+        cursor = resolver.query(uri, None, None, None, None)
+        if cursor is None:
+            return None
+        try:
+            if cursor.moveToFirst():
+                idx = cursor.getColumnIndex("_display_name")
+                if idx != -1:
+                    name = cursor.getString(idx)
+                    if name:
+                        return os.path.basename(str(name))
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+def copy_content_uri_to_cache(uri_string, display_name=None):
+    """Скопировать content:// документ во временный файл приложения.
+
+    Возвращает путь к локальному файлу или None. pypdf/pypdfium2 не умеют
+    читать content:// URI напрямую, поэтому копия обязательна. Пикер
+    (ACTION_OPEN_DOCUMENT) выдаёт приложению read-доступ к выбранному
+    документу, разрешения на storage не нужны.
+    """
+    from jnius import autoclass
+    Uri = autoclass("android.net.Uri")
+    activity, resolver = _android_resolver_and_activity()
+    uri = Uri.parse(uri_string) if isinstance(uri_string, str) else uri
+
+    name = display_name or _android_display_name(uri) or "document.pdf"
+    name = os.path.basename(name) or "document.pdf"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+
+    try:
+        cache_dir = App.get_running_app().user_data_dir
+    except Exception:
+        cache_dir = os.path.join(os.path.expanduser("~"), "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    dest = os.path.join(cache_dir, "picked_" + name.replace("/", "_"))
+
+    # Конвертация byte[] в pyjnius не даёт "читать в свой буфер", поэтому
+    # забираем у ContentResolver нативный файловый дескриптор и копируем
+    # его средствами Python (pipe или обычный файл — os.read справляется).
+    pfd = None
+    fd = -1
+    try:
+        pfd = resolver.openFileDescriptor(uri, "r")
+        if pfd is None:
+            return None
+        fd = pfd.detachFd()
+    except Exception:
+        try:
+            if pfd is not None:
+                pfd.close()
+        except Exception:
+            pass
+        return None
+
+    try:
+        with os.fdopen(fd, "rb") as src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst, 256 * 1024)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    if not os.path.exists(dest) or os.path.getsize(dest) == 0:
+        return None
+    return dest
+
+
+class _AndroidPdfPicker:
+    """Системный пикер PDF через ACTION_OPEN_DOCUMENT.
+
+    Результат приходит асинхронно в on_activity_result (python-for-android
+    диспетчеризует его в Python), поэтому выбранный путь передаётся через
+    callback on_path(path_or_None, display_name_or_None).
+    """
+
+    REQUEST_CODE = 0x0DC3  # arbitrary unique request code
+
+    def __init__(self, on_path):
+        from android import activity  # только на устройстве (p4a)
+        self.on_path = on_path
+        activity.bind(on_activity_result=self._on_activity_result)
+        self._activity_helper = activity
+
+    def open(self):
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        ctx = PythonActivity.mActivity
+        Intent = autoclass("android.content.Intent")
+        intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.setType("application/pdf")
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        ctx.startActivityForResult(intent, self.REQUEST_CODE)
+
+    def _on_activity_result(self, request_code, result_code, data):
+        if request_code != self.REQUEST_CODE:
+            return
+        Activity = None
+        try:
+            from jnius import autoclass
+            Activity = autoclass("android.app.Activity")
+        except Exception:
+            pass
+        ok = result_code == (Activity.RESULT_OK if Activity else -1)
+        if not ok or data is None:
+            Clock.schedule_once(lambda dt: self.on_path(None, None))
+            return
+        uri = None
+        try:
+            uri = data.getData()
+        except Exception:
+            uri = None
+        if uri is None:
+            Clock.schedule_once(lambda dt: self.on_path(None, None))
+            return
+        display_name = _android_display_name(uri)
+        try:
+            uri_string = uri.toString()
+        except Exception:
+            uri_string = str(uri)
+        try:
+            path = copy_content_uri_to_cache(uri_string, display_name)
+        except Exception:
+            path = None
+        Clock.schedule_once(lambda dt: self.on_path(path, display_name))
+
+
+def _wrap_label(text, font_size="14sp", bold=False, halign="left",
+                min_height=None, color=None):
+    """Label, которая переносит текст и сама подбирает высоту."""
+    if min_height is None:
+        min_height = dp(28)
+    kwargs = dict(text=text, font_size=font_size, bold=bold, halign=halign,
+                  valign="middle", size_hint_y=None)
+    if color:
+        kwargs["color"] = color
+    lbl = Label(**kwargs)
+
+    def _resize(inst, *_):
+        inst.text_size = (inst.width, None)
+        h = max(inst.texture_size[1] + dp(6), min_height)
+        inst.height = h
+
+    lbl.bind(width=_resize)
+    lbl.bind(texture_size=lambda inst, ts: setattr(
+        inst, "height", max(ts[1] + dp(6), min_height)))
+    _resize(lbl)
+    return lbl
+
+
 class AnonymizerScreen(BoxLayout):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.orientation = "vertical"
-        self.padding = 10
-        self.spacing = 8
+        self.padding = 0
+        self.spacing = 0
         self.input_path = None
+        self.input_display_name = None
         self.output_path = None
         self.shared_uri = None
         self.processor = PDFProcessor()
@@ -144,62 +316,86 @@ class AnonymizerScreen(BoxLayout):
         self.checkboxes = {}
         self._build_ui()
 
+    # ---------- UI ----------
     def _build_ui(self):
-        self.add_widget(Label(
-            text=f"{APP_NAME} v{APP_VERSION}",
-            size_hint_y=None, height=36, font_size="20sp", bold=True,
-        ))
-        self.add_widget(Label(
-            text=f"Локальный ИИ: {self.engine.info()} • офлайн",
-            size_hint_y=None, height=24, font_size="12sp",
-        ))
+        scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
+        content = BoxLayout(orientation="vertical", spacing=dp(8),
+                            padding=dp(10), size_hint_y=None)
+        content.bind(minimum_height=content.setter("height"))
 
-        self.file_label = Label(text="Файл не выбран", size_hint_y=None, height=30)
-        self.add_widget(self.file_label)
-        btn_open = Button(text="📂 Открыть PDF", size_hint_y=None, height=48)
+        content.add_widget(_wrap_label(
+            f"{APP_NAME} v{APP_VERSION}", font_size="20sp", bold=True,
+            halign="center", min_height=dp(36)))
+        content.add_widget(_wrap_label(
+            f"Локальный ИИ: {self.engine.info()} • офлайн",
+            font_size="12sp", halign="center", min_height=dp(22)))
+
+        self.file_label = _wrap_label("Файл не выбран", min_height=dp(28))
+        content.add_widget(self.file_label)
+
+        btn_open = Button(text="📂 Открыть PDF", size_hint_y=None, height=dp(48))
         btn_open.bind(on_press=self.open_file_dialog)
-        self.add_widget(btn_open)
+        content.add_widget(btn_open)
 
-        self.add_widget(Label(text="Что закрашивать (пустые места):", size_hint_y=None, height=24))
-        grid = GridLayout(cols=2, size_hint_y=None, height=150)
+        content.add_widget(_wrap_label(
+            "Что закрашивать (пустые места):", font_size="13sp",
+            min_height=dp(24)))
         for typ, label in TYPE_LABELS.items():
-            row = BoxLayout(orientation="horizontal", size_hint_y=None, height=24)
-            cb = CheckBox(active=True, size_hint_x=None, width=30)
+            row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                            spacing=dp(4), height=dp(34))
+            cb = CheckBox(active=True, size_hint_x=None, width=dp(40))
             self.checkboxes[typ] = cb
             row.add_widget(cb)
-            row.add_widget(Label(text=label, halign="left"))
-            grid.add_widget(row)
-        self.add_widget(grid)
+            row_lbl = _wrap_label(label, font_size="12sp", min_height=dp(32))
+            row.add_widget(row_lbl)
+            content.add_widget(row)
 
-        btn_run = Button(text="Обезличить документ", size_hint_y=None, height=52, background_color=(0.2, 0.6, 0.3, 1))
+        btn_run = Button(text="Обезличить документ", size_hint_y=None,
+                         height=dp(52), background_color=(0.2, 0.6, 0.3, 1))
         btn_run.bind(on_press=self.run_anonymize)
-        self.add_widget(btn_run)
+        content.add_widget(btn_run)
 
-        self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=16)
-        self.add_widget(self.progress)
+        self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(16))
+        content.add_widget(self.progress)
 
-        self.status_label = Label(text="Готов к работе", size_hint_y=None, height=30)
-        self.add_widget(self.status_label)
+        self.status_label = _wrap_label("Готов к работе", min_height=dp(28))
+        content.add_widget(self.status_label)
 
-        self.results_input = TextInput(text="", multiline=True, readonly=True, size_hint_y=None, height=140)
-        self.add_widget(self.results_input)
+        self.results_input = TextInput(text="", multiline=True, readonly=True,
+                                       size_hint_y=None, height=dp(150),
+                                       font_size="12sp")
+        content.add_widget(self.results_input)
 
-        row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=48, spacing=8)
-        btn_save = Button(text="Сохранить на устройство")
+        row2 = BoxLayout(orientation="horizontal", size_hint_y=None,
+                         height=dp(48), spacing=dp(8))
+        btn_save = Button(text="Сохранить на устройство", font_size="13sp")
         btn_save.bind(on_press=self.save_file)
-        btn_share = Button(text="Поделиться")
+        btn_share = Button(text="Поделиться", font_size="13sp")
         btn_share.bind(on_press=self.share_file)
         row2.add_widget(btn_save)
         row2.add_widget(btn_share)
-        self.add_widget(row2)
+        content.add_widget(row2)
 
-        self.add_widget(Label(
-            text="Всё обрабатывается локально на устройстве. Интернет не нужен.",
-            size_hint_y=None, height=24, font_size="11sp",
-        ))
+        content.add_widget(_wrap_label(
+            "Всё обрабатывается локально на устройстве. Интернет не нужен.",
+            font_size="11sp", halign="center", min_height=dp(22)))
+
+        scroll.add_widget(content)
+        self.add_widget(scroll)
 
     # ---------- Файл ----------
     def open_file_dialog(self, *args):
+        if platform == "android":
+            try:
+                self.status_label.text = "Открываю системный выбор файла…"
+                picker = _AndroidPdfPicker(self._on_android_pdf_picked)
+                # держим ссылку, чтобы не собрать GC до результата
+                self._picker = picker
+                picker.open()
+                return
+            except Exception as e:
+                self.status_label.text = f"Не удалось открыть пикер: {e}"
+                return
         try:
             start_dir = base_save_dir()
         except Exception:
@@ -209,6 +405,12 @@ class AnonymizerScreen(BoxLayout):
         chooser.bind(on_submit=lambda c, sel: self._on_file_selected(sel, popup))
         popup.open()
 
+    def _on_android_pdf_picked(self, path, display_name):
+        if not path:
+            self.status_label.text = "Файл не выбран"
+            return
+        self._accept_input(path, display_name or os.path.basename(path))
+
     def _on_file_selected(self, selection, popup):
         popup.dismiss()
         if not selection:
@@ -217,10 +419,14 @@ class AnonymizerScreen(BoxLayout):
         if not path.lower().endswith(".pdf"):
             self.status_label.text = "Выберите файл PDF"
             return
+        self._accept_input(path, os.path.basename(path))
+
+    def _accept_input(self, path, display_name=None):
         self.input_path = path
+        self.input_display_name = display_name or os.path.basename(path)
         self.output_path = default_output_path(path)
         self.shared_uri = None
-        self.file_label.text = f"Файл: {os.path.basename(path)}"
+        self.file_label.text = f"Файл: {self.input_display_name}"
         self.status_label.text = "Файл выбран. Нажмите «Обезличить»."
         try:
             text = self.processor.preview_text(path)

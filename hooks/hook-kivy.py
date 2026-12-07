@@ -8,15 +8,21 @@
    `kivy_install/modules` — его ожидает стандартный runtime hook
    (pyi_rth_kivy), который сам подхватывается по имени хука `hook-kivy.py`.
 2. Регистрирует DLL-директории kivy_deps (sdl2/glew/angle) в sys.path, чтобы
-   binary dependency analysis нашёл и положил SDL2.dll, glew32.dll и т.д.
-3. Перечисляет hiddenimports явно — без collect_submodules.
-
-Провайдеры Kivy лениво загружаются через Factory в рантайме.
+   binary dependency analysis нашёл и положил SDL2.dll и т.д. Дополнительно
+   все DLL из dep_bins пакетов kivy_deps включены в binaries явно (в корень
+   бандла) — чтобы DLL, загружаемые динамически, тоже были в сборке.
+3. Перечисляет ВСЕ расширения Cython (kivy/**/*.so) явно — modulegraph не
+   анализирует .pyx и не видит C-уровневых переходов между ними. Урок из
+   v1.0.0: без kivy.graphics.buffer и company EXE падал с
+   ModuleNotFoundError при старте.
 """
+import glob
 import os
 import sys
 
 import kivy
+
+_KIVY_ROOT = os.path.dirname(kivy.__file__)
 
 datas = [
     (kivy.kivy_data_dir,
@@ -25,6 +31,7 @@ datas = [
      os.path.join('kivy_install', os.path.basename(kivy.kivy_modules_dir))),
 ]
 
+binaries = []
 try:
     import kivy_deps
     import pkgutil
@@ -37,18 +44,27 @@ try:
         except Exception:
             continue
         dep_bins = getattr(mod, 'dep_bins', None)
-        if dep_bins:
-            sys.path.extend(dep_bins)
+        if not dep_bins:
+            continue
+        sys.path.extend(dep_bins)
+        for dep_bin in dep_bins:
+            for pattern in ('*.dll', '*.DLL'):
+                for f in glob.glob(os.path.join(dep_bin, pattern)):
+                    binaries.append((f, '.'))
 except Exception:
     # kivy_deps не установлены (не Windows) — DLL собирать нечего.
     pass
 
 hiddenimports = [
-    "kivy.factory",
+    # --- клавиатурный ввод / события (cython, не видны из .py) ---
+    "kivy._clock",
+    "kivy._event",
+    "kivy._metrics",
+    "kivy.properties",
+    "kivy.weakproxy",
+    # --- ядро (провайдеры) ---
     "kivy.weakmethod",
     "kivy.core.gl",
-    "kivy.graphics",
-    "kivy.graphics.cgl",
     "kivy.core.window._window_sdl2",
     "kivy.core.window.window_sdl2",
     "kivy.core.window.window_info",
@@ -66,6 +82,36 @@ hiddenimports = [
     "kivy.core.clipboard.clipboard_winctypes",
     "kivy.core.clipboard.clipboard_dummy",
     "kivy.core.audio.audio_sdl2",
+    # --- graphics: всё, что есть в kivy/graphics (.pyx) ---
+    "kivy.graphics",
+    "kivy.graphics.boxshadow",
+    "kivy.graphics.buffer",
+    "kivy.graphics.compiler",
+    "kivy.graphics.context",
+    "kivy.graphics.context_instructions",
+    "kivy.graphics.cgl",
+    "kivy.graphics.cgl_backend",
+    "kivy.graphics.cgl_backend.cgl_debug",
+    "kivy.graphics.cgl_backend.cgl_gl",
+    "kivy.graphics.cgl_backend.cgl_glew",
+    "kivy.graphics.cgl_backend.cgl_mock",
+    "kivy.graphics.cgl_backend.cgl_sdl2",
+    "kivy.graphics.fbo",
+    "kivy.graphics.gl_instructions",
+    "kivy.graphics.instructions",
+    "kivy.graphics.opengl",
+    "kivy.graphics.opengl_utils",
+    "kivy.graphics.scissor_instructions",
+    "kivy.graphics.shader",
+    "kivy.graphics.stencil_instructions",
+    "kivy.graphics.svg",
+    "kivy.graphics.tesselator",
+    "kivy.graphics.texture",
+    "kivy.graphics.transformation",
+    "kivy.graphics.vbo",
+    "kivy.graphics.vertex",
+    "kivy.graphics.vertex_instructions",
+    # --- UI ---
     "kivy.uix.boxlayout",
     "kivy.uix.button",
     "kivy.uix.checkbox",
@@ -77,10 +123,17 @@ hiddenimports = [
     "kivy.uix.scrollview",
     "kivy.uix.progressbar",
     "kivy.uix.widget",
-    "kivy.uix.behaviors",
     "kivy.uix.floatlayout",
+    "kivy.uix.relativelayout",
+    "kivy.uix.anchorlayout",
+    "kivy.uix.behaviors",
+    "kivy.uix.modalview",
+    "kivy.uix.stacklayout",
+    "kivy.uix.splitter",
     "kivy.lang",
     "kivy.input",
     "kivy.input.postproc",
     "kivy.input.providers",
+    "kivy.modules",
+    "kivy.cache",
 ]
