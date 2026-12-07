@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.2 — обезличивание PDF локально.
+"""Document Anonymizer v1.0.3 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
@@ -12,6 +12,7 @@
 import os
 import sys
 import shutil
+import tempfile
 import threading
 
 # --- Kivy ---
@@ -31,9 +32,10 @@ from kivy.utils import platform
 
 from anonymizer.pdf_processor import PDFProcessor
 from anonymizer.ai_engine import LocalAIEngine
+import updater
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -314,7 +316,19 @@ class AnonymizerScreen(BoxLayout):
         self.processor = PDFProcessor()
         self.engine = LocalAIEngine()
         self.checkboxes = {}
+        self._active_popup = None
+        self._busy = False
+        self._update_info = None
+        self._update_state = "idle"  # idle | checking | available | downloading
+        self._drop_buffer = []
+        self._drop_timer = None
         self._build_ui()
+        try:
+            from kivy.core.window import Window
+            Window.bind(on_drop_file=self.on_drop_file,
+                        on_drop_end=self.on_drop_end)
+        except Exception:
+            pass
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -330,12 +344,24 @@ class AnonymizerScreen(BoxLayout):
             f"Локальный ИИ: {self.engine.info()} • офлайн",
             font_size="12sp", halign="center", min_height=dp(22)))
 
+        self.update_btn = Button(text="🔄 Проверить обновления",
+                                 size_hint_y=None, height=dp(36),
+                                 font_size="13sp",
+                                 background_color=(0.25, 0.25, 0.25, 1))
+        self.update_btn.bind(on_press=self.on_update_pressed)
+        content.add_widget(self.update_btn)
+
         self.file_label = _wrap_label("Файл не выбран", min_height=dp(28))
         content.add_widget(self.file_label)
 
         btn_open = Button(text="📂 Открыть PDF", size_hint_y=None, height=dp(48))
         btn_open.bind(on_press=self.open_file_dialog)
         content.add_widget(btn_open)
+        if platform != "android":
+            content.add_widget(_wrap_label(
+                "Совет: перетащите один или несколько PDF в окно — "
+                "они будут обезличены пакетом",
+                font_size="11sp", halign="center", min_height=dp(18)))
 
         content.add_widget(_wrap_label(
             "Что закрашивать (пустые места):", font_size="13sp",
@@ -494,6 +520,10 @@ class AnonymizerScreen(BoxLayout):
         if not enabled:
             self.status_label.text = "Выберите хотя бы один тип"
             return
+        if self._busy:
+            self.status_label.text = "Подождите, идёт обработка…"
+            return
+        self._busy = True
         self.status_label.text = "Обработка..."
         self.progress.value = 0
 
@@ -504,7 +534,7 @@ class AnonymizerScreen(BoxLayout):
                 result = self.processor.process(
                     self.input_path, self.output_path, enabled, progress_callback=cb
                 )
-                def done_ui():
+                def done_ui(dt):
                     self.progress.value = 100
                     summ = result.get("summary", {})
                     lines = [
@@ -516,9 +546,20 @@ class AnonymizerScreen(BoxLayout):
                     lines.append(f"Файл: {self.output_path}")
                     self.results_input.text = "\n".join(lines)
                     self.status_label.text = "Готово! Можно сохранить или поделиться."
+                    self._busy = False
+                    # Десктоп: сразу спрашиваем, куда сохранить PDF
+                    if platform != "android":
+                        try:
+                            if self.output_path and os.path.exists(self.output_path):
+                                self.save_file()
+                        except Exception:
+                            pass
                 Clock.schedule_once(done_ui)
             except Exception as e:
-                Clock.schedule_once(lambda dt: setattr(self.status_label, "text", f"Ошибка: {e}"))
+                def fail_ui(dt):
+                    self.status_label.text = f"Ошибка: {e}"
+                    self._busy = False
+                Clock.schedule_once(fail_ui)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -545,17 +586,18 @@ class AnonymizerScreen(BoxLayout):
             except Exception as e:
                 self.status_label.text = f"Ошибка сохранения: {e}"
                 return
-        # Desktop: ~/Downloads
-        try:
-            dest_dir = base_save_dir()
-            dest = os.path.join(dest_dir, filename)
-            if os.path.abspath(dest) != os.path.abspath(self.output_path):
-                shutil.copy2(self.output_path, dest)
-            self.status_label.text = f"Сохранено: {dest}"
-            if platform == "win":
-                os.startfile(dest_dir)  # noqa
-        except Exception as e:
-            self.status_label.text = f"Ошибка сохранения: {e}"
+        # Desktop: спросить, куда сохранить
+        initial_name = os.path.basename(self.output_path)
+        initial_dir = os.path.dirname(self.output_path) or base_save_dir()
+        ok, dest = self._ask_saveas_tkinter(initial_name, initial_dir)
+        if ok:
+            if not dest:
+                self.status_label.text = "Сохранение отменено"
+                return
+            self._save_output_to(dest)
+            return
+        # Запасной путь: ввести полный путь внутри приложения
+        self._save_as_popup_fallback(self.output_path)
 
     # ---------- Поделиться ----------
     def share_file(self, *args):
@@ -581,10 +623,401 @@ class AnonymizerScreen(BoxLayout):
             self.status_label.text = f"Файл: {self.output_path} ({e})"
 
 
+
+
+    # ---------- Drag & Drop (Windows / Linux) ----------
+    def on_drop_file(self, window, filename, x=0, y=0, *args):
+        try:
+            if isinstance(filename, bytes):
+                path = filename.decode("utf-8", errors="replace")
+            else:
+                path = str(filename)
+        except Exception:
+            path = str(filename)
+        path = path.strip().strip("\x00")
+        if not path:
+            return
+        self._drop_buffer.append(path)
+        # SDL2 шлёт по событию на каждый файл + on_drop_end в конце:
+        # собираем пачку, небольшой запасной таймер на случай других платформ.
+        if self._drop_timer is not None:
+            self._drop_timer.cancel()
+        self._drop_timer = Clock.schedule_once(self._flush_drops, 0.5)
+
+    def on_drop_end(self, window, x=0, y=0, *args):
+        if self._drop_timer is not None:
+            self._drop_timer.cancel()
+            self._drop_timer = None
+        self._flush_drops()
+
+    def _flush_drops(self, dt=None):
+        self._drop_timer = None
+        paths = self._drop_buffer
+        self._drop_buffer = []
+        pdfs = [p for p in paths if p.lower().endswith(".pdf") and os.path.isfile(p)]
+        if not pdfs:
+            if paths:
+                self.status_label.text = "Можно перетаскивать только PDF-файлы"
+            return
+        if self._busy:
+            self.status_label.text = "Подождите, идёт обработка…"
+            return
+        if len(pdfs) == 1:
+            self._accept_input(pdfs[0], os.path.basename(pdfs[0]))
+            return
+        self._ask_batch(pdfs)
+
+    # ---------- Пакетная обработка ----------
+    def _batch_dest(self, src, folder):
+        base = os.path.splitext(os.path.basename(src))[0] + "_anonymized.pdf"
+        parent = folder or os.path.dirname(os.path.abspath(src))
+        dest = os.path.join(parent, base)
+        if not os.path.exists(dest):
+            return dest
+        stem = dest[:-4]
+        i = 1
+        while os.path.exists(f"{stem}_{i}.pdf"):
+            i += 1
+        return f"{stem}_{i}.pdf"
+
+    @staticmethod
+    def _ask_folder_tkinter(title):
+        """(True, folder|None) — диалог сработал (None = отмена); (False, None) — tkinter недоступен."""
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception:
+            return False, None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                folder = filedialog.askdirectory(title=title)
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            return True, (folder or None)
+        except Exception:
+            return False, None
+
+    def _ask_batch(self, pdfs):
+        ok, folder = self._ask_folder_tkinter(
+            f"Куда сохранить {len(pdfs)} обезличенных PDF? (Отмена — рядом с оригиналами)")
+        if not ok:
+            # tkinter недоступен: запасной выбор папки внутри приложения
+            self._folder_popup_fallback(pdfs)
+            return
+        if not folder:
+            folder = None  # отмена → сохраняем рядом с оригиналами
+        self._start_batch(pdfs, folder)
+
+    def _folder_popup_fallback(self, pdfs):
+        content = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+        content.add_widget(_wrap_label(
+            "Папка для сохранения (пусто — рядом с оригиналами):",
+            font_size="13sp", min_height=dp(24)))
+        inp = TextInput(text="", multiline=False, size_hint_y=None, height=dp(40))
+        content.add_widget(inp)
+        row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        ok_btn = Button(text="Обработать")
+        row.add_widget(ok_btn)
+        cancel = Button(text="Отмена")
+        row.add_widget(cancel)
+        content.add_widget(row)
+        popup = Popup(title="Пакетная обработка", content=content,
+                      size_hint=(0.9, 0.35))
+
+        def _go(*_):
+            folder = inp.text.strip() or None
+            if folder and not os.path.isdir(folder):
+                self.status_label.text = f"Папка не найдена: {folder}"
+                return
+            popup.dismiss()
+            self._start_batch(pdfs, folder)
+
+        ok_btn.bind(on_press=_go)
+        cancel.bind(on_press=popup.dismiss)
+        self._active_popup = popup
+        popup.open()
+
+    def _start_batch(self, pdfs, folder):
+        enabled = self._enabled_types()
+        if not enabled:
+            self.status_label.text = "Выберите хотя бы один тип"
+            return
+        self._busy = True
+        total = len(pdfs)
+        self.progress.value = 0
+        self.status_label.text = f"Пакетная обработка: 0/{total}…"
+        self.results_input.text = ""
+
+        def worker():
+            results = []
+            for i, src in enumerate(pdfs, 1):
+                dst = self._batch_dest(src, folder)
+                try:
+                    result = self.processor.process(src, dst, enabled)
+                    results.append((src, dst, None, result))
+                except Exception as e:
+                    results.append((src, dst, str(e), None))
+
+                def progress_ui(dt, i=i):
+                    self.progress.value = (i / total) * 100
+                    self.status_label.text = f"Пакетная обработка: {i}/{total}…"
+                Clock.schedule_once(progress_ui)
+            Clock.schedule_once(lambda dt: self._batch_done(results))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _batch_done(self, results):
+        self._busy = False
+        self.progress.value = 100
+        ok_n = sum(1 for r in results if r[2] is None)
+        lines = [f"Пакет готов: {ok_n} из {len(results)} файлов."]
+        for src, dst, err, result in results:
+            name = os.path.basename(src)
+            if err is None:
+                lines.append(f"✓ {name} → {dst}")
+            else:
+                lines.append(f"✗ {name}: {err}")
+        self.results_input.text = "\n".join(lines)
+        self.status_label.text = "Пакетная обработка завершена."
+        if results and results[0][2] is None and platform == "win":
+            try:
+                os.startfile(os.path.dirname(os.path.abspath(results[0][1])))  # noqa
+            except Exception:
+                pass
+
+    # ---------- «Сохранить на устройство» ----------
+    @staticmethod
+    def _ask_saveas_tkinter(initial_name, initial_dir):
+        """(True, path|None) — диалог отработал (None = отмена); (False, None) — tkinter недоступен."""
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception:
+            return False, None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                path = filedialog.asksaveasfilename(
+                    title="Куда сохранить PDF",
+                    defaultextension=".pdf",
+                    filetypes=[("PDF-файлы", "*.pdf")],
+                    initialfile=initial_name,
+                    initialdir=initial_dir or "")
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            return True, (path or None)
+        except Exception:
+            return False, None
+
+    def _save_as_popup_fallback(self, default_dest):
+        content = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+        content.add_widget(_wrap_label(
+            "Полный путь для сохранения:", font_size="13sp", min_height=dp(24)))
+        inp = TextInput(text=default_dest, multiline=False,
+                        size_hint_y=None, height=dp(40))
+        content.add_widget(inp)
+        row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        ok_btn = Button(text="Сохранить")
+        row.add_widget(ok_btn)
+        cancel = Button(text="Отмена")
+        row.add_widget(cancel)
+        content.add_widget(row)
+        popup = Popup(title="Сохранить PDF", content=content,
+                      size_hint=(0.9, 0.35))
+
+        def _go(*_):
+            dest = inp.text.strip()
+            if not dest:
+                return
+            if not dest.lower().endswith(".pdf"):
+                dest += ".pdf"
+            popup.dismiss()
+            self._save_output_to(dest)
+
+        ok_btn.bind(on_press=_go)
+        cancel.bind(on_press=popup.dismiss)
+        self._active_popup = popup
+        popup.open()
+
+    def _save_output_to(self, dest):
+        try:
+            dest_dir = os.path.dirname(dest)
+            if dest_dir and not os.path.isdir(dest_dir):
+                os.makedirs(dest_dir, exist_ok=True)
+            if os.path.abspath(dest) != os.path.abspath(self.output_path):
+                shutil.copy2(self.output_path, dest)
+            self.output_path = dest
+            self.status_label.text = f"Сохранено: {dest}"
+            if platform == "win":
+                try:
+                    os.startfile(os.path.dirname(dest) or ".")  # noqa
+                except Exception:
+                    pass
+        except Exception as e:
+            self.status_label.text = f"Ошибка сохранения: {e}"
+
+    # ---------- Обновления ----------
+    def on_update_pressed(self, *args):
+        state = self._update_state
+        if state in ("checking", "downloading"):
+            return
+        if state == "available":
+            self._start_download()
+            return
+        self._check_for_updates(manual=True)
+
+    def _check_for_updates(self, manual=False):
+        if self._busy and manual:
+            self.status_label.text = "Подождите, идёт обработка…"
+            return
+        if self._update_state == "checking":
+            return
+        self._update_state = "checking"
+        self.update_btn.disabled = True
+        self.update_btn.text = "Проверяю обновления…"
+        if manual:
+            self.status_label.text = "Проверяю обновления…"
+
+        def worker():
+            err = None
+            info = None
+            try:
+                info = updater.check_for_update(APP_VERSION, strict=manual)
+            except Exception as e:
+                err = str(e)
+            Clock.schedule_once(lambda dt: self._update_checked(info, err, manual))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_checked(self, info, err, manual):
+        self.update_btn.disabled = False
+        if info:
+            self._update_info = info
+            self._update_state = "available"
+            self.update_btn.text = f"⬇ Скачать и установить {info['tag']}"
+            self.update_btn.background_color = (0.85, 0.45, 0.1, 1)
+            self.status_label.text = f"Доступно обновление: {info['tag']}"
+            return
+        self._update_state = "idle"
+        self._update_info = None
+        self.update_btn.text = "🔄 Проверить обновления"
+        self.update_btn.background_color = (0.25, 0.25, 0.25, 1)
+        if manual:
+            if err:
+                self.status_label.text = f"Не удалось проверить обновления: {err}"
+            else:
+                self.status_label.text = f"У вас актуальная версия (v{APP_VERSION})"
+
+    def _start_download(self):
+        info = self._update_info
+        if not info:
+            self._check_for_updates(manual=True)
+            return
+        app = App.get_running_app()
+        dest_dir = tempfile.gettempdir() if platform != "android" else app.user_data_dir
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except Exception:
+            pass
+        dest = os.path.join(dest_dir, info["asset_name"])
+        self._update_state = "downloading"
+        self._busy = True
+        self.update_btn.disabled = True
+        self.update_btn.text = "Скачиваю обновление… 0%"
+        self.progress.value = 0
+        self.status_label.text = f"Скачиваю {info['tag']}…"
+
+        def worker():
+            err = None
+            try:
+                updater.download_file(
+                    info["url"], dest,
+                    progress=lambda f: Clock.schedule_once(lambda dt: self._download_progress(f)))
+            except Exception as e:
+                err = str(e)
+            Clock.schedule_once(lambda dt: self._download_done(dest, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_progress(self, fraction):
+        self.progress.value = fraction * 100
+        try:
+            self.update_btn.text = f"Скачиваю обновление… {int(fraction * 100)}%"
+        except Exception:
+            pass
+
+    def _download_done(self, dest, err):
+        self._busy = False
+        self.update_btn.disabled = False
+        if err:
+            self._update_state = "available"
+            self.update_btn.text = f"⬇ Повторить загрузку {self._update_info['tag']}"
+            self.status_label.text = f"Ошибка загрузки: {err}"
+            return
+        self.progress.value = 100
+        if platform == "win":
+            self.status_label.text = "Устанавливаю обновление и перезапускаю…"
+            try:
+                ok, msg = updater.apply_update_windows(dest)
+            except Exception as e:
+                ok, msg = False, f"Не удалось запустить установку: {e}"
+            if ok:
+                self.update_btn.text = "Обновление установлено — перезапуск…"
+                self.status_label.text = msg
+                Clock.schedule_once(lambda dt: App.get_running_app().stop(), 1.5)
+            else:
+                self.update_btn.text = f"⬇ Повторить загрузку {self._update_info['tag']}"
+                self.status_label.text = msg
+                self._update_state = "available"
+            return
+        if platform == "android":
+            # открываем системный установщик APK
+            try:
+                ok, msg = updater.apply_update_android(dest, self._update_info["asset_name"])
+            except Exception as e:
+                ok, msg = False, f"Не удалось открыть установщик: {e}"
+        else:
+            # прочие платформы (Linux и т.п.): открываем страницу релиза в браузере
+            ok = updater.open_url(self._update_info["url"])
+            msg = "Открываю страницу релиза в браузере…" if ok else \
+                "Скачайте обновление со страницы релиза: " + self._update_info["url"]
+        self.status_label.text = msg
+        self.update_btn.text = "🔄 Проверить обновления"
+        self._update_state = "idle"
+
 class AnonymizerApp(App):
     def build(self):
         self.title = f"{APP_NAME} v{APP_VERSION}"
+        try:
+            from kivy.core.window import Window
+            Window.bind(on_keyboard=self._on_keyboard)
+        except Exception:
+            pass
         return AnonymizerScreen()
+
+    def _on_keyboard(self, window, key, scancode, codepoint, modifier):
+        # 27 — кнопка «Назад» на Android: закрываем приложение
+        if key == 27:
+            App.get_running_app().stop()
+            return True
+        return False
+
+    def on_start(self):
+        try:
+            root = self.root
+            if root is not None:
+                root._check_for_updates(manual=False)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
