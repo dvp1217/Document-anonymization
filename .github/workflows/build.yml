@@ -13,6 +13,7 @@ jobs:
   build-windows:
     name: Build Windows EXE
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -42,29 +43,39 @@ jobs:
             tail -n 12 install.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::PIP-PYINSTALLER: $line"; done
             exit $code
           fi
-          which python pip
           python --version
-          python -c "import kivy" || echo "::error::IMPORT-FAIL kivy"
-          python -c "import pymupdf" || echo "::error::IMPORT-FAIL pymupdf"
-          python -c "import pypdfium2_raw" || echo "::error::IMPORT-FAIL pypdfium2_raw"
-          python -c "import kivy_deps.sdl2; print('sdl2 dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
+          which python
+          python -c "import kivy; print('kivy ok')" || echo "::error::IMPORT-FAIL kivy"
+          python -c "import pymupdf; print('pymupdf ok')" || echo "::error::IMPORT-FAIL pymupdf"
+          python -c "import kivy_deps.sdl2; print('dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
       - name: Build EXE
         shell: bash
         run: |
           set +e
           export KIVY_NO_CONSOLELOG=1
           export KIVY_LOG_LEVEL=critical
+          export KIVY_DOC=1
+          export SDL_VIDEODRIVER=dummy
+          export SDL_AUDIODRIVER=dummy
           date -u
-          pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1
+          timeout 25m pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1 &
+          PID=$!
+          HB=0
+          while kill -0 $PID 2>/dev/null; do
+            sleep 10
+            HB=$((HB+1))
+            [ $((HB % 6)) -eq 0 ] && echo "::error::HB $(date -u +%H:%M:%S) build.log=$(wc -c < build.log 2>/dev/null || echo NA)B"
+            [ $((HB % 6)) -eq 0 ] && tail -n 1 build.log | sed 's/%/%25/g; s/\r/ /g' | cut -c1-140 | sed 's/^/::error::LAST: /'
+          done
+          wait $PID
           code=$?
           date -u
           echo "exit_code=$code"
           wc -l build.log
-          echo "::warning::PATHSET: $(sed -n '/Module search paths/,+14p' build.log | tr -d '\r' | tr '\n' '|')"
-          echo "::warning::NBINS: $(grep -ci 'Adding binary' build.log)"
-          echo "::warning::MUNICHECK: $(grep -ciE 'mupdf|sdl2|pdfium' build.log)"
-          echo "::warning::ANALYSIS: $(grep -nE 'Running Analysis|Building PYZ|Building EXE|Appending PKG|Build complete' build.log | tail -5 | tr '\n' '|')"
-          tail -n 8 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::warning::TAIL: $line"; done
+          echo "::error::NBINS: $(grep -ci 'Adding binary' build.log)"
+          echo "::error::ANALYSIS: $(grep -nE 'Running Analysis|Building PYZ|Building EXE|Appending PKG|Build complete' build.log | tail -6 | tr '\n' '|')"
+          echo "::error::PATHSET: $(sed -n '/Module search paths/,+14p' build.log | tr -d '\r' | tr '\n' '|' | cut -c1-900)"
+          tail -n 12 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
           exit $code
       - name: Verify EXE
         shell: bash
