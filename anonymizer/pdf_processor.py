@@ -200,12 +200,12 @@ class PDFProcessor:
                 for r in gfx:
                     page.add_redact_annot(r, fill=(1, 1, 1))
                 graphics_total += len(gfx)
-                # Проход 2: удаляем изображения и чернила, текст НЕ трогаем
-                # (сохраняет, напр., «Главный инж. проекта:» под чернильной подписью)
+                # Проход 2: удаляем изображения и чернила ВМЕСТЕ с пересекающимся текстом
+                # (по просьбе пользователя — безопаснее; текст подписи-сноски может быть удалён)
                 page.apply_redactions(
                     images=fitz.PDF_REDACT_IMAGE_REMOVE,
                     graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-                    text=fitz.PDF_REDACT_TEXT_NONE,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
                 )
             if progress_callback:
                 progress_callback(pno + 1, pages)

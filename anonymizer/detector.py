@@ -44,6 +44,15 @@ _FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
 _SURNAME_DATE = re.compile(
     r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё.]{1,4})?[\s\u00a0]+\d{2}\.\d{2}(?:\.\d{2,4})?\b"
 )
+# Маркер должности в блоке подписи/утверждения (для поиска инициалов рядом)
+_TITLE_MARKER = re.compile(
+    r"\b(?:главн\w*\s+инж\w*(?:\s+проекта)?|инж\w*\s+проекта|ГИП|"
+    r"разраб\w*|провер\w*|утверд\w*|исполн\w*|согл\w*|"
+    r"н\.?\s*контр\w*|нач\w*\s+отд\w*)",
+    re.IGNORECASE,
+)
+# Голые инициалы: «Д.Г», «Д. Г.», «Д.Г.»
+_INITIALS = re.compile(r"(?<![А-ЯЁA-Z])[А-ЯЁ]\.\s?[А-ЯЁ]\.?")
 
 # Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом.
 # Длинные формулировки первыми; связь \s (включая переносы строк).
@@ -246,6 +255,21 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if len(words_list) < 2:
                 continue
             add(t, "fio", s, e, 0.8)
+        # Должность-маркер (Разраб./Проверил/ГИП/…) + голые инициалы — только инициалы,
+        # которые не покрылись полными ФИО-правилами (напр. «Главный инж.: … Д.Г»)
+        for mk in _TITLE_MARKER.finditer(text):
+            window = text[mk.end(): mk.end() + 80]
+            # только в пределах той же строки
+            nl = window.find("\n")
+            if nl != -1:
+                window = window[:nl]
+            base = mk.end()
+            for im in _INITIALS.finditer(window):
+                s_i = base + im.start()
+                e_i = base + im.end()
+                if _overlaps(s_i, e_i, entities):
+                    continue
+                add(im.group(0), "fio", s_i, e_i, 0.78)
 
     # --- Города ---
     if "city" in enabled_types:
