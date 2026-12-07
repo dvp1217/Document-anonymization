@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.1 — обезличивание PDF локально.
+"""Document Anonymizer v1.0.2 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
@@ -33,7 +33,7 @@ from anonymizer.pdf_processor import PDFProcessor
 from anonymizer.ai_engine import LocalAIEngine
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -384,6 +384,35 @@ class AnonymizerScreen(BoxLayout):
         self.add_widget(scroll)
 
     # ---------- Файл ----------
+    @staticmethod
+    def _ask_pdf_tkinter():
+        """Нативный диалог «Открыть PDF» (tkinter).
+
+        Возвращает (True, path|None) если диалог отработал (None = отмена),
+        иначе (False, None) — tkinter недоступен/сломан, нужен запасной путь.
+        """
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception:
+            return False, None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                path = filedialog.askopenfilename(
+                    title="Выберите PDF",
+                    filetypes=[("PDF-файлы", "*.pdf"), ("Все файлы", "*.*")],
+                )
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            return True, (path or None)
+        except Exception:
+            return False, None
+
     def open_file_dialog(self, *args):
         if platform == "android":
             try:
@@ -396,6 +425,16 @@ class AnonymizerScreen(BoxLayout):
             except Exception as e:
                 self.status_label.text = f"Не удалось открыть пикер: {e}"
                 return
+        # Desktop: сначала нативный диалог (надёжно, с фильтром *.pdf)
+        ok, path = self._ask_pdf_tkinter()
+        if ok:
+            if path:
+                if not path.lower().endswith(".pdf"):
+                    self.status_label.text = "Выберите файл PDF"
+                    return
+                self._accept_input(path, os.path.basename(path))
+            return
+        # Запасной путь: выбор внутри Kivy (treeview входит в сборку)
         try:
             start_dir = base_save_dir()
         except Exception:
@@ -544,6 +583,7 @@ class AnonymizerScreen(BoxLayout):
 
 class AnonymizerApp(App):
     def build(self):
+        self.title = f"{APP_NAME} v{APP_VERSION}"
         return AnonymizerScreen()
 
 

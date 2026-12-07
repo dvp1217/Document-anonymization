@@ -4,7 +4,9 @@
 Backend 1 (основной, Windows/Linux): PyMuPDF — нативные redaction-аннотации.
 Backend 2 (Android, лучший): pypdfium2 — растеризация страниц в изображения
 и закрашивание белым; текст исчезает полностью (сильная анонимизация).
-Backend 3 (Android, запасной): pdfminer.six + pypdf — векторный оверлей.
+Backend 3 (Android, основной/запасной): pdfminer.six + pypdf,
+векторный белый оверлей. Backend 2 используется только если libpdfium
+нативно совместима (на чистом ARM-Android колёса x86_64 — откат на Backend 3).
 """
 import io
 import os
@@ -31,11 +33,14 @@ class PDFProcessor:
                 import fitz  # старые версии PyMuPDF
             return self._process_fitz(input_path, output_path, enabled_types, progress_callback)
         except ImportError:
-            try:
-                import pypdfium2  # noqa: F401
-                return self._process_raster(input_path, output_path, enabled_types, progress_callback)
-            except Exception:
-                return self._process_fallback(input_path, output_path, enabled_types, progress_callback)
+            pass
+        try:
+            import pypdfium2 as pdfium
+            probe = pdfium.PdfDocument(input_path)  # грузит нативную libpdfium
+            probe.close()
+            return self._process_raster(input_path, output_path, enabled_types, progress_callback)
+        except Exception:
+            return self._process_fallback(input_path, output_path, enabled_types, progress_callback)
 
     # ---------- PyMuPDF ----------
     def _process_fitz(self, input_path, output_path, enabled_types, progress_callback):
@@ -134,7 +139,7 @@ class PDFProcessor:
         summary = {}
         pages = len(reader.pages)
 
-        # pdfminer обрабатывает документ целиком — собираем инфо по страницам
+        # pdfium обрабатывает документ целиком — собираем инфо по страницам
         page_info = {}
         for pno, items, text, w, h in extract_pages_info(input_path):
             page_info[pno] = (items, text, w, h)

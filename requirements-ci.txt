@@ -2,6 +2,7 @@ Kivy==2.3.2
 PyMuPDF==1.28.2
 plyer==2.1.0
 pypdf==7.3.0
-pdfminer.six==20260107
 pypdfium2==5.15.2
 Pillow==13.0.0
+charset-normalizer==3.5.3
+pdfminer.six==20260107

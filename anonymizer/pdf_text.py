@@ -1,17 +1,74 @@
 # -*- coding: utf-8 -*-
-"""Извлечение текста и точных прямоугольников символов через pdfminer.six.
+"""Извлечение текста и прямоугольников символов из PDF.
 
-Чистый Python — работает на Android. Используется во fallback-режиме
-(merge белых прямоугольников поверх страниц через pypdf).
+Два пути:
+  1. pypdfium2 (ctypes к PDFium) — быстро, точные bbox символов. Работает
+     там, где нативная libpdfium совместима с платформой (Linux/Windows/macOS
+     с самим pypdfium2). На Android в APK попадает колёсо для хост-платформы
+     (manylinux x86_64), поэтому на ARM устройствах libpdfium не грузится —
+     здесь любой сбой выбран как сигнал отказа и используется запасной путь.
+  2. pdfminer.six — чистый Python, работает на Android всегда.
+
+extract_pages_info — диспетчер: pdfium, при любой ошибке — pdfminer.
+Структура items: [{"t": str, "bbox": (x0,y0,x1,y1) | None, "line": int}],
+text == ''.join(it['t']) — индексы текста совпадают с элементами.
 """
 
+__all__ = ["extract_pages_info", "rects_for_span"]
+
+
+# ---------- pypdfium2 ----------
+
+def _extract_pages_info_pdfium(input_path):
+    import pypdfium2 as pdfium
+    from pypdfium2 import raw as pdfium_c
+
+    doc = pdfium.PdfDocument(input_path)
+    try:
+        for pno in range(len(doc)):
+            page = doc[pno]
+            try:
+                w, h = page.get_width(), page.get_height()
+                tp = page.get_textpage()
+                try:
+                    items, text = _chars_pdfium(tp, pdfium_c)
+                finally:
+                    tp.close()
+                yield pno, items, text, w, h
+            finally:
+                page.close()
+    finally:
+        doc.close()
+
+
+def _chars_pdfium(tp, pdfium_c):
+    items = []
+    chars = []
+    line_id = 0
+    n = tp.count_chars()
+    for i in range(n):
+        u = pdfium_c.FPDFText_GetUnicode(tp, i)
+        ch = chr(u) if u else "�"
+        if ch in ("\r", "\n", "\t", "\x0b", "\x0c"):
+            items.append({"t": ch, "bbox": None, "line": line_id})
+            chars.append(ch)
+            if ch == "\n":
+                line_id += 1
+            continue
+        try:
+            l, b, r, t = tp.get_charbox(i)
+            bbox = (min(l, r), min(b, t), max(l, r), max(b, t))
+        except Exception:
+            bbox = None
+        items.append({"t": ch, "bbox": bbox, "line": line_id})
+        chars.append(ch)
+    return items, "".join(chars)
+
+
+# ---------- pdfminer.six (чистый Python, Android) ----------
 
 def extract_page_chars(page_layout):
-    """По лэйауту страницы возвращает список элементов:
-
-    [{"t": str, "bbox": (x0,y0,x1,y1) | None, "line": int}, ...]
-    и итоговую строку text, индексы которой совпадают с элементами.
-    """
+    """По лэйауту страницы (pdfminer) возвращает items и text."""
     from pdfminer.layout import LTTextContainer, LTTextLine, LTChar, LTAnno
 
     items = []
@@ -33,6 +90,37 @@ def extract_page_chars(page_layout):
     return items, text
 
 
+def _extract_pages_info_pdfminer(input_path):
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LAParams
+
+    for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
+        items, text = extract_page_chars(layout)
+        yield pno, items, text, layout.width, layout.height
+
+
+# ---------- публичный API ----------
+
+def extract_pages_info(input_path):
+    """Генератор: (page_index, items, text, width, height) для каждой страницы.
+
+    Сначала pypdfium2; при любой ошибке (например, неродная libpdfium в APK) —
+    pdfminer.six. bbox в PDF-единицах, y снизу вверх.
+    """
+    try:
+        # материализуем первую страницу — именно на ней обычно падает загрузка .so
+        gen = _extract_pages_info_pdfium(input_path)
+        first = next(gen, None)
+        if first is None:
+            raise RuntimeError("пустой документ или ошибка pdfium")
+    except Exception:
+        yield from _extract_pages_info_pdfminer(input_path)
+        return
+
+    yield first
+    yield from gen
+
+
 def rects_for_span(items, start, end, pad=1.5):
     """Объединить bbox символов span в построчные прямоугольники."""
     by_line = {}
@@ -49,13 +137,3 @@ def rects_for_span(items, start, end, pad=1.5):
         y1 = max(b[3] for b in boxes) + pad
         rects.append((x0, y0, x1 - x0, y1 - y0))
     return rects
-
-
-def extract_pages_info(input_path):
-    """Генератор: (page_index, items, text, width, height) для каждой страницы."""
-    from pdfminer.high_level import extract_pages
-    from pdfminer.layout import LAParams
-
-    for pno, layout in enumerate(extract_pages(input_path, laparams=LAParams())):
-        items, text = extract_page_chars(layout)
-        yield pno, items, text, layout.width, layout.height
