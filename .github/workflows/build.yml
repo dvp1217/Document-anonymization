@@ -27,12 +27,13 @@ jobs:
         shell: bash
         run: |
           set +e
-          pyinstaller --noconfirm --onefile --windowed --noupx --name DocumentAnonymizer main.py > build.log 2>&1
+          timeout 40m pyinstaller --noconfirm --onefile --windowed --noupx --name DocumentAnonymizer main.py > build.log 2>&1
           code=$?
           if [ $code -ne 0 ]; then
             tail -n 25 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
             exit $code
           fi
+          ls -la dist/
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
@@ -52,6 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libncursesw5-dev cmake libffi-dev libssl-dev
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
       - name: Install buildozer
         run: pip install buildozer==1.6.0 cython==0.29.36 cmake==3.28.4
       - name: Pre-seed Android SDK
