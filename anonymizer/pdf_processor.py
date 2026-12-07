@@ -29,6 +29,75 @@ def _is_ink_color(col):
     return (b - max(r, g)) >= 0.10 and b >= 0.25 and r <= 0.75
 
 
+def _cubic_extrema(p0, p1, p2, p3):
+    """Точные экстремумы кубической кривой Безье внутри (0, 1) по обеим осям."""
+    ts = []
+    for idx in (0, 1):
+        a = 3 * (3 * p1[idx] - p0[idx] - 3 * p2[idx] + p3[idx])
+        b = 6 * (p0[idx] - 2 * p1[idx] + p2[idx])
+        c = 3 * (p1[idx] - p0[idx])
+        if abs(a) < 1e-9:
+            if abs(b) > 1e-9:
+                t = -c / b
+                if 0 < t < 1:
+                    ts.append(t)
+            continue
+        disc = b * b - 4 * a * c
+        if disc < 0:
+            continue
+        sq = disc ** 0.5
+        for t in ((-b + sq) / (2 * a), (-b - sq) / (2 * a)):
+            if 0 < t < 1:
+                ts.append(t)
+    return ts
+
+
+def _cubic_point(p0, p1, p2, p3, t):
+    mt = 1 - t
+    return (mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t ** 3 * p3[0],
+            mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t ** 3 * p3[1])
+
+
+def _drawing_bounds(d):
+    """Точный bbox векторного элемента (как в pdf_drawings): кривые по экстремумам,
+    а не по выпуклому многоугольнику контрольных точек."""
+    xs, ys = [], []
+    def _pt(p):
+        if hasattr(p, "x"):
+            return (p.x, p.y)
+        return (p[0], p[1])
+
+    for it in d.get("items", []):
+        kind = it[0] if it else None
+        if kind == "l":
+            pts = [_pt(it[1]), _pt(it[2])]
+        elif kind == "c":
+            p0, p1, p2, p3 = [_pt(it[i]) for i in (1, 2, 3, 4)]
+            pts = [p0, p3] + [_cubic_point(p0, p1, p2, p3, t)
+                              for t in _cubic_extrema(p0, p1, p2, p3)]
+        elif kind == "re":
+            r = it[1]
+            xs += [r.x0, r.x1]; ys += [r.y0, r.y1]
+            continue
+        elif kind == "qu":
+            q = it[1]
+            try:
+                r = q.rect
+                xs += [r.x0, r.x1]; ys += [r.y0, r.y1]
+            except Exception:
+                pass
+            continue
+        elif kind == "pil":
+            continue
+        else:
+            continue
+        xs += [p[0] for p in pts]
+        ys += [p[1] for p in pts]
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def _graphics_rects(page):
     """Ключевые графические элементы (эмблемы, подписи-чёрнила) на странице."""
     rects = []
@@ -49,11 +118,12 @@ def _graphics_rects(page):
     try:
         for d in page.get_drawings():
             if _is_ink_color(d.get("color")) or _is_ink_color(d.get("fill")):
-                try:
-                    import pymupdf as fitz
+                import pymupdf as fitz
+                b = _drawing_bounds(d)
+                if b:
+                    r = fitz.Rect(b[0], b[1], b[2], b[3])
+                else:
                     r = fitz.Rect(d.get("rect"))
-                except Exception:
-                    continue
                 if r.width > 1.5 and r.height > 1.5:
                     rects.append(r)
     except Exception:
@@ -118,19 +188,27 @@ class PDFProcessor:
                     page.add_redact_annot(r, fill=(1, 1, 1))
                 if rects:
                     total_entities.append(ent)
+            # Проход 1: удаляем только текст сущностей, графику и изображения не трогаем
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
             # эмблемы/логотипы (изображения) и «чернильные» графические элементы
             if graphics_on:
                 gfx = _graphics_rects(page)
                 for r in gfx:
                     page.add_redact_annot(r, fill=(1, 1, 1))
                 graphics_total += len(gfx)
+                # Проход 2: удаляем изображения и чернила, текст НЕ трогаем
+                # (сохраняет, напр., «Главный инж. проекта:» под чернильной подписью)
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                    text=fitz.PDF_REDACT_TEXT_NONE,
+                )
             if progress_callback:
                 progress_callback(pno + 1, pages)
-            page.apply_redactions(
-                images=fitz.PDF_REDACT_IMAGE_REMOVE,
-                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-                text=fitz.PDF_REDACT_TEXT_REMOVE,
-            )
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         doc.save(output_path, garbage=4, deflate=True)
         doc.close()
