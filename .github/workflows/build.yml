@@ -27,14 +27,27 @@ jobs:
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; Write-Host "excluded: $p" } catch { Write-Host "no Defender or no perms: $_" }
           }
       - name: Install deps
+        shell: bash
         run: |
-          pip install --retries 5 --timeout 60 -r requirements-ci.txt
-          pip install --retries 5 --timeout 60 pyinstaller==6.22.3
+          set +e
+          pip install --retries 3 --timeout 30 -r requirements-ci.txt > install.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            tail -n 12 install.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::PIP: $line"; done
+            exit $code
+          fi
+          pip install --retries 3 --timeout 30 pyinstaller==6.22.3 >> install.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            tail -n 12 install.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::PIP-PYINSTALLER: $line"; done
+            exit $code
+          fi
+          which python pip
+          python --version
           python -c "import kivy" || echo "::error::IMPORT-FAIL kivy"
           python -c "import pymupdf" || echo "::error::IMPORT-FAIL pymupdf"
           python -c "import pypdfium2_raw" || echo "::error::IMPORT-FAIL pypdfium2_raw"
           python -c "import kivy_deps.sdl2; print('sdl2 dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
-          (pip list 2>/dev/null | tr -d '\r' | grep -iE "kivy|pymupdf|pypdfium|pillow|pypdf|pdfminer|plyer" | while IFS= read -r line; do echo "::error::PIP: $line"; done) || true
       - name: Build EXE
         shell: bash
         run: |
