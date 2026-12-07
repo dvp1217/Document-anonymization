@@ -65,7 +65,12 @@ jobs:
           cp -a /tmp/cmdtools/cmdline-tools/. "$SDK/tools/"
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" --licenses || true
           "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "build-tools;35.0.0" "platforms;android-34"
-          ls "$SDK"
+          ANT_DIR="$HOME/.buildozer/android/platform/apache-ant-1.9.4"
+          mkdir -p "$ANT_DIR"
+          (curl -fSL --retry 3 -o /tmp/ant.tar.gz https://archive.apache.org/dist/ant/binaries/apache-ant-1.9.4-bin.tar.gz \
+            || curl -fSL --retry 3 -o /tmp/ant.tar.gz https://dlcdn.apache.org/ant/binaries/apache-ant-1.10.15-bin.tar.gz)
+          tar -xzf /tmp/ant.tar.gz -C "$ANT_DIR" --strip-components=1
+          ls "$SDK" "$ANT_DIR"
       - name: Build APK
         shell: bash
         run: |
