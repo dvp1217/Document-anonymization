@@ -19,6 +19,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Exclude workspace from Defender scan
+        shell: powershell
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, "C:\hostedtoolcache\windows\Python")
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; Write-Host "excluded: $p" } catch { Write-Host "no Defender or no perms: $_" }
+          }
       - name: Install deps
         run: |
           pip install -r requirements-ci.txt
@@ -35,16 +42,15 @@ jobs:
           date -u
           echo "exit_code=$code"
           wc -l build.log
-          echo "=== last Traceback block ==="
-          awk '/Traceback \(most recent call last\)/{n=NR} END{print n}' build.log > /tmp/tb_line
-          TB=$(cat /tmp/tb_line)
+          TB=$(grep -n -m1 -E "Traceback \(most recent call last\)" build.log | cut -d: -f1)
+          echo "traceback_line=$TB"
+          echo "=== header of log ==="
+          head -n 6 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::H: $line"; done
+          echo "=== exception lines ==="
+          grep -n -E -i "Error|Exception|Traceback|died" build.log | tail -n 4 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::E: $line"; done
           if [ -n "$TB" ]; then
-            tail -n +"$TB" build.log | head -n 80 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+            sed -n "${TB},+12p" build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::T: $line"; done
           fi
-          echo "=== error-ish lines ==="
-          grep -n -E -i "error|exception|traceback|died|timed out|killed" build.log | tail -n 30 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
-          echo "=== tail ==="
-          tail -n 20 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
           exit $code
       - name: Upload EXE
         if: success()
@@ -52,13 +58,6 @@ jobs:
         with:
           name: DocumentAnonymizer-exe
           path: dist/DocumentAnonymizer.exe
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
 
   build-android:
     name: Build Android APK
