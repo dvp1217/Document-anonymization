@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""Детектор персональных данных и реквизитов (правила + словари).
+
+Типы сущностей:
+  fio         — ФИО (фамилия, имя, отчество, инициалы)
+  org         — названия организаций
+  requisites  — реквизиты (ИНН, ОГРН, КПП, СНИЛС, паспорт, счета, БИК, телефон, email)
+  city        — названия городов
+  street      — улицы и адреса
+  signature   — подписи (подпись, /ФИО/, линии, М.П.)
+"""
+import re
+from dataclasses import dataclass, asdict
+from .dictionaries import CITIES, STREET_TYPES, ORG_FORMS, STOP_WORDS
+
+
+@dataclass
+class Entity:
+    text: str
+    type: str  # fio | org | requisites | city | street | signature
+    start: int
+    end: int
+    confidence: float = 1.0
+
+    def to_dict(self):
+        return asdict(self)
+
+
+# ---------- Регулярные выражения ----------
+
+# ФИО: Фамилия Имя [Отчество] (2-4 слова, жадно с обрезкой стоп-слов по краям)
+_FIO_FULL = re.compile(
+    r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё]{2,}){1,3}\b"
+)
+# Инициалы: И.И. Иванов / Иванов И.И. / И. Иванов
+_FIO_INIT = re.compile(
+    r"\b(?:[А-ЯЁ]\.\s*){1,3}[А-ЯЁ][а-яё]{2,}\b"
+    r"|\b[А-ЯЁ][а-яё]{2,}\s+(?:[А-ЯЁ]\.\s*){1,3}"
+    r"|\b[А-ЯЁ]\.\s*[А-ЯЁ][а-яё]{2,}\b"
+)
+# ФИО в скобках/через слэш (типично для подписей): /Иванов И.И./
+_FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
+
+# Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом
+_ORG_QUOTED = re.compile(
+    r"\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|НКО|АНО|ГБУ|МУП|ГУП|ФГУП|ФБУ|ФГБУ|ФАО|ФГУ|ФГБОУ|ФГАОУ)\s*"
+    r"(?:«[^»\n]{2,80}»|\"[^\"]{2,80}\"|'[^'\n]{2,80}'|[А-ЯЁA-Z][^\n,;]{2,80})",
+    re.IGNORECASE,
+)
+_ORG_WORD = re.compile(
+    r"\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|НКО|АНО|ГБУ|МУП|ГУП|ФГУП|ФБУ|ФГБУ|ФАО|ФГУ|ФГБОУ|ФГАОУ)"
+    r"\s+[А-ЯЁA-Z][А-Яа-яЁёA-Za-z0-9\s\-]{1,60}",
+)
+# «Название» после слов Организация/Компания/Предприятие
+_ORG_CONTEXT = re.compile(
+    r"\b(?:организац\w*|компани\w*|предприяти\w*|учреждени\w*|фонд\w*|фирм\w*|завод\w*|фабрик\w*)"
+    r"\s*(?:«[^»\n]{2,80}»|\"[^\"]{2,80}\")",
+    re.IGNORECASE,
+)
+
+# Реквизиты
+_REQUISITES = [
+    ("inn", re.compile(r"\bИНН\s*:?\s*(\d{10}|\d{12})\b", re.IGNORECASE)),
+    ("ogrn", re.compile(r"\bОГРН\s*:?\s*(\d{13}|\d{15})\b", re.IGNORECASE)),
+    ("kpp", re.compile(r"\bКПП\s*:?\s*(\d{9})\b", re.IGNORECASE)),
+    ("snils", re.compile(r"\b\d{3}-\d{3}-\d{3}\s*\d{2}\b")),
+    ("passport", re.compile(r"\b(?:паспорт|пасп\.)\s*(?:серия\s*)?(\d{4})\s*(?:№\s*)?(\d{6})\b", re.IGNORECASE)),
+    ("passport_num", re.compile(r"\b\d{4}\s+\d{6}\b")),
+    ("account", re.compile(r"\b(?:сч\.?|счёт|расч[её]тный\s+счёт|лицевой\s+счёт)\s*:?\s*№?\s*(\d{20})\b", re.IGNORECASE)),
+    ("account_bare", re.compile(r"\b\d{20}\b")),
+    ("bik", re.compile(r"\bБИК\s*:?\s*(\d{9})\b", re.IGNORECASE)),
+    ("phone", re.compile(r"(?:\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("inn_bare", re.compile(r"\b(?:ИНН|ОГРН|КПП)\b[^\d]{0,10}(\d{9,15})")),
+]
+
+# Города: "г. Москва", "город Москва", "в г. Москве" (творительный падеж — упрощённо)
+_CITY_PREFIX = re.compile(
+    r"\b(?:г\.|город|гор\.|в\s+г\.|в\s+городе)\s*([А-ЯЁ][А-Яа-яЁё\- ]{1,40})",
+    re.IGNORECASE,
+)
+# Подписи
+_SIGNATURE = [
+    re.compile(r"\bподпис\w*\b[^\n]{0,60}", re.IGNORECASE),
+    re.compile(r"/\s*[А-ЯЁA-Z][^/\n]{1,60}\s*/"),
+    re.compile(r"_{3,}\s*(?:/[^\n]{0,40}/)?"),
+    re.compile(r"\bМ\.П\.\b"),
+    re.compile(r"\bподписано\b[^\n]{0,40}", re.IGNORECASE),
+    re.compile(r"\bподписал\w*\b[^\n]{0,40}", re.IGNORECASE),
+]
+
+# Улицы: "ул. Ленина", "улица Ленина, д. 5", "пр. Мира"
+# Порядок важен: длинные формы первыми, иначе "ул" съест начало "улица".
+_STREET = re.compile(
+    r"\b(?:улица|проспект|переулок|бульвар|набережная|площадь|шоссе|аллея|проезд|тупик|спуск|тракт|"
+    r"микрорайон|посёлок|деревня|село|хутор|аул|кишлак|"
+    r"ул\.|пр-т|пр\.|пер\.|бул\.|наб\.|пл\.|мкр\.|пос\.|дер\.|ст\.|ш\.)"
+    r"\s*[А-ЯЁA-Zа-яёa-z0-9\-]+(?:\s+[А-ЯЁA-Zа-яёa-z0-9\-]+){0,3}"
+    r"(?:,?\s*(?:д\.|дом|кв\.|квартира|стр\.|корп\.|вл\.|владение)\s*\d+[А-Яа-яA-Za-z]?)?",
+    re.IGNORECASE,
+)
+
+
+def _is_stop(text: str) -> bool:
+    low = text.strip().lower()
+    if low in STOP_WORDS:
+        return True
+    # если все слова — стоп-слова
+    words = re.findall(r"[а-яёa-z]+", low)
+    if words and all(w in STOP_WORDS for w in words):
+        return True
+    return False
+
+
+def _overlaps(a_start, a_end, entities):
+    for e in entities:
+        if not (a_end <= e.start or a_start >= e.end):
+            return True
+    return False
+
+
+def detect_entities(text: str, enabled_types=None) -> list:
+    """Найти все сущности в тексте. enabled_types — set типов или None (все)."""
+    if enabled_types is None:
+        enabled_types = {"fio", "org", "requisites", "city", "street", "signature"}
+    entities = []
+
+    def add(m_text, typ, s, e, conf=1.0):
+        m_text = m_text.strip()
+        if len(m_text) < 2:
+            return
+        if _is_stop(m_text) and typ in ("fio", "city"):
+            return
+        if _overlaps(s, e, entities):
+            return
+        entities.append(Entity(m_text, typ, s, e, conf))
+
+    # --- Реквизиты (самые точные, ставим первыми) ---
+    if "requisites" in enabled_types:
+        for name, pat in _REQUISITES:
+            for m in pat.finditer(text):
+                # для шаблонов с группами берём всё совпадение
+                add(m.group(0), "requisites", m.start(), m.end(), 0.98)
+
+    # --- Организации ---
+    if "org" in enabled_types:
+        for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_CONTEXT):
+            for m in pat.finditer(text):
+                add(m.group(0), "org", m.start(), m.end(), 0.95)
+
+    # --- Подписи ---
+    if "signature" in enabled_types:
+        for pat in _SIGNATURE:
+            for m in pat.finditer(text):
+                add(m.group(0), "signature", m.start(), m.end(), 0.9)
+
+    # --- Улицы ---
+    if "street" in enabled_types:
+        for m in _STREET.finditer(text):
+            add(m.group(0), "street", m.start(), m.end(), 0.92)
+
+    # --- Города ---
+    if "city" in enabled_types:
+        for m in _CITY_PREFIX.finditer(text):
+            city = m.group(1).strip()
+            # обрезаем хвост после запятой/точки
+            city = re.split(r"[,;.]", city)[0].strip()
+            if len(city) >= 3 and not _is_stop(city):
+                add(city, "city", m.start(1), m.start(1) + len(city), 0.9)
+        # города по словарю (без префикса)
+        for city in CITIES:
+            c = city.strip()
+            if len(c) < 4:
+                continue
+            for m in re.finditer(r"\b" + re.escape(c) + r"\b", text):
+                # не дублировать, если уже найден с префиксом
+                if _overlaps(m.start(), m.end(), entities):
+                    continue
+                # контекст: "в Москве", "г. Москва" уже покрыты; одиночные вхождения
+                add(m.group(0), "city", m.start(), m.end(), 0.75)
+
+    # --- ФИО ---
+    if "fio" in enabled_types:
+        for m in _FIO_SLASH.finditer(text):
+            inner = m.group(0).strip("/ ").strip()
+            if len(inner) >= 4 and not _is_stop(inner):
+                add(m.group(0), "fio", m.start(), m.end(), 0.9)
+        for m in _FIO_INIT.finditer(text):
+            t = m.group(0).strip()
+            if not _is_stop(t):
+                add(t, "fio", m.start(), m.end(), 0.88)
+        for m in _FIO_FULL.finditer(text):
+            # обрезаем стоп-слова по краям (напр. «Директор», «Согласовано»)
+            words = list(re.finditer(r"[А-ЯЁа-яё]+", m.group(0)))
+            if not words:
+                continue
+            left = 0
+            right = len(words) - 1
+            while left <= right and words[left].group(0).lower() in STOP_WORDS:
+                left += 1
+            while right >= left and words[right].group(0).lower() in STOP_WORDS:
+                right -= 1
+            if right - left + 1 < 2:
+                continue
+            s = m.start() + words[left].start()
+            e = m.start() + words[right].end()
+            if _overlaps(s, e, entities):
+                continue
+            t = text[s:e].strip()
+            if _is_stop(t):
+                continue
+            words_list = t.split()
+            if len(words_list) < 2:
+                continue
+            add(t, "fio", s, e, 0.8)
+
+    entities.sort(key=lambda e: e.start)
+    return entities
+
+
+def summarize(entities) -> dict:
+    """Статистика по типам."""
+    out = {}
+    for e in entities:
+        out[e.type] = out.get(e.type, 0) + 1
+    return out
