@@ -17,6 +17,9 @@ android.api = 34
 android.ndk = 25b
 android.archs = arm64-v8a, armeabi-v7a
 android.accept_sdk_license = True
+# SDK предустановлено в CI (pre-seed): буилдозер не должен тянуть
+# несуществующую preview-версию build-tools (38.0.0rc1)
+android.skip_update = True
 # PyMuPDF не собирается через python-for-android в v1.0.0 — используется
 # pypdfium2 (растеризация) либо оверлей pdfminer.six+pypdf (чистые колёса).
 # На Windows/Linux PyMuPDF доступен.

@@ -54,6 +54,18 @@ jobs:
           sudo apt-get install -y git zip unzip openjdk-17-jdk autoconf libtool pkg-config zlib1g-dev libncursesw5-dev cmake libffi-dev libssl-dev
       - name: Install buildozer
         run: pip install buildozer==1.6.0 cython==0.29.36
+      - name: Pre-seed Android SDK
+        run: |
+          set -e
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK/tools"
+          curl -fSL --retry 3 -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          rm -rf /tmp/cmdtools && mkdir -p /tmp/cmdtools
+          unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools
+          cp -a /tmp/cmdtools/cmdline-tools/. "$SDK/tools/"
+          yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" --licenses || true
+          "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "build-tools;35.0.0" "platforms;android-34"
+          ls "$SDK"
       - name: Build APK
         shell: bash
         run: |
