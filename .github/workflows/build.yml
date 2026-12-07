@@ -24,7 +24,15 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller==6.22.3
       - name: Build EXE
-        run: pyinstaller --noconfirm --onefile --windowed --name DocumentAnonymizer main.py
+        shell: bash
+        run: |
+          set +e
+          pyinstaller --noconfirm --onefile --windowed --name DocumentAnonymizer main.py > build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            tail -n 25 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+            exit $code
+          fi
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
@@ -47,7 +55,17 @@ jobs:
       - name: Install buildozer
         run: pip install buildozer==1.6.0 cython==0.29.36
       - name: Build APK
-        run: buildozer android debug
+        shell: bash
+        run: |
+          set +e
+          buildozer android debug > build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            grep -iE "error|failed|exception|traceback|denied|not found" build.log | tail -n 18 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 12 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::TAIL: $line"; done
+            exit $code
+          fi
+          ls -la bin/
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
