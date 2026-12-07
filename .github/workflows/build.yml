@@ -30,6 +30,10 @@ jobs:
         run: |
           pip install -r requirements-ci.txt
           pip install pyinstaller==6.22.3
+          python -c "import kivy; print('::warning::KIVY@' + kivy.__file__)"
+          python -c "import pymupdf; print('::warning::PYMUPDF@' + pymupdf.__file__)"
+          python -c "import pypdfium2_raw, os; print('::warning::PDFIUM@' + os.path.dirname(pypdfium2_raw.__file__))"
+          python -c "import kivy_deps.sdl2, os; print('::warning::KIVY_SDL2@' + os.path.dirname(kivy_deps.sdl2.__file__) + ' dep_bins=' + repr(kivy_deps.sdl2.dep_bins))"
       - name: Build EXE
         shell: bash
         run: |
@@ -37,20 +41,16 @@ jobs:
           export KIVY_NO_CONSOLELOG=1
           export KIVY_LOG_LEVEL=critical
           date -u
-          timeout 40m pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1
+          pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1
           code=$?
           date -u
           echo "exit_code=$code"
           wc -l build.log
-          TB=$(grep -n -m1 -E "Traceback \(most recent call last\)" build.log | cut -d: -f1)
-          echo "traceback_line=$TB"
-          echo "=== header of log ==="
-          head -n 6 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::H: $line"; done
-          echo "=== exception lines ==="
-          grep -n -E -i "Error|Exception|Traceback|died" build.log | tail -n 4 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::E: $line"; done
-          if [ -n "$TB" ]; then
-            sed -n "${TB},+12p" build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::T: $line"; done
-          fi
+          echo "::warning::PATHSET: $(sed -n '/Module search paths/,+14p' build.log | tr -d '\r' | tr '\n' '|')"
+          echo "::warning::NBINS: $(grep -ci 'Adding binary' build.log)"
+          echo "::warning::MUNICHECK: $(grep -ciE 'mupdf|sdl2|pdfium' build.log)"
+          echo "::warning::ANALYSIS: $(grep -nE 'Running Analysis|Building PYZ|Building EXE|Appending PKG|Build complete' build.log | tail -5 | tr '\n' '|')"
+          tail -n 8 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::warning::TAIL: $line"; done
           exit $code
       - name: Verify EXE
         shell: bash
@@ -63,6 +63,13 @@ jobs:
             echo "::error::EXE too small ($SIZE bytes) - Kivy/PyMuPDF binaries probably not bundled"
             exit 1
           fi
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
       - name: Upload EXE
         if: success()
         uses: actions/upload-artifact@v4

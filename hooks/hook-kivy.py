@@ -49,7 +49,6 @@ hiddenimports = [
     "kivy.core.gl",
     "kivy.graphics",
     "kivy.graphics.cgl",
-    "kivy.graphics.cgl_backend_gl",
     "kivy.core.window._window_sdl2",
     "kivy.core.window.window_sdl2",
     "kivy.core.window.window_info",
