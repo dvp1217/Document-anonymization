@@ -100,6 +100,7 @@ def _drawing_bounds(d):
 
 def _graphics_rects(page):
     """Ключевые графические элементы (эмблемы, подписи-чёрнила) на странице."""
+    import pymupdf as fitz
     rects = []
     try:
         for info in page.get_image_info():
@@ -107,7 +108,6 @@ def _graphics_rects(page):
             if not bbox:
                 continue
             try:
-                import pymupdf as fitz
                 r = fitz.Rect(bbox)
             except Exception:
                 continue
@@ -118,7 +118,6 @@ def _graphics_rects(page):
     try:
         for d in page.get_drawings():
             if _is_ink_color(d.get("color")) or _is_ink_color(d.get("fill")):
-                import pymupdf as fitz
                 b = _drawing_bounds(d)
                 if b:
                     r = fitz.Rect(b[0], b[1], b[2], b[3])
@@ -170,30 +169,37 @@ class PDFProcessor:
         graphics_on = not enabled_types or "graphics" in enabled_types
         for pno in range(pages):
             page = doc[pno]
-            text = page.get_text("text")
+            # один TextPage на страницу (иначе каждая get_text/search_for
+            # пересобирает страницу текста заново — основная невидимая работа)
+            tp = page.get_textpage()
+            text = page.get_text("text", textpage=tp)
             entities = self.engine.detect(text, enabled_types)
+            page_pending = 0
             for ent in entities:
                 needle = re.sub(r"\s+", " ", ent.text).strip()
-                rects = page.search_for(needle)
+                rects = page.search_for(needle, textpage=tp)
                 if not rects:
                     for part in re.split(r"\n+", ent.text):
                         part = re.sub(r"\s+", " ", part).strip()
                         if len(part) >= 2:
-                            rects += page.search_for(part)
+                            rects += page.search_for(part, textpage=tp)
                 if not rects:
                     for word in needle.split():
                         if len(word) >= 4:
-                            rects.extend(page.search_for(word))
+                            rects.extend(page.search_for(word, textpage=tp))
                 for r in rects:
                     page.add_redact_annot(r, fill=(1, 1, 1))
+                page_pending += len(rects)
                 if rects:
                     total_entities.append(ent)
-            # Проход 1: удаляем только текст сущностей, графику и изображения не трогаем
-            page.apply_redactions(
-                images=fitz.PDF_REDACT_IMAGE_NONE,
-                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                text=fitz.PDF_REDACT_TEXT_REMOVE,
-            )
+            # Проход 1: удаляем только текст сущностей, графику и изображения не трогаем.
+            # Если на странице не добавлено ни одной аннотации — проход пропускаем.
+            if page_pending:
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
+                )
             # эмблемы/логотипы (изображения) и «чернильные» графические элементы
             if graphics_on:
                 gfx = _graphics_rects(page)
@@ -201,12 +207,14 @@ class PDFProcessor:
                     page.add_redact_annot(r, fill=(1, 1, 1))
                 graphics_total += len(gfx)
                 # Проход 2: удаляем изображения и чернила ВМЕСТЕ с пересекающимся текстом
-                # (по просьбе пользователя — безопаснее; текст подписи-сноски может быть удалён)
-                page.apply_redactions(
-                    images=fitz.PDF_REDACT_IMAGE_REMOVE,
-                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-                    text=fitz.PDF_REDACT_TEXT_REMOVE,
-                )
+                # (по просьбе пользователя — безопаснее; текст подписи-сноски может быть удалён).
+                # Если на странице нечего удалять — pass 2 пропускаем целиком.
+                if gfx:
+                    page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                        text=fitz.PDF_REDACT_TEXT_REMOVE,
+                    )
             if progress_callback:
                 progress_callback(pno + 1, pages)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)

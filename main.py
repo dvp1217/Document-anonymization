@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.6 — обезличивание PDF локально.
+"""Document Anonymizer v1.0.7 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
@@ -14,6 +14,7 @@ import sys
 import shutil
 import tempfile
 import threading
+import time
 
 # --- Kivy ---
 from kivy.app import App
@@ -35,7 +36,7 @@ from anonymizer.ai_engine import LocalAIEngine
 import updater
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -75,40 +76,77 @@ def base_save_dir():
 
 
 def save_copy_android(src_path, filename):
-    """Сохранить копию в Downloads через MediaStore (API 29+).
+    """Сохранить копию в Downloads через MediaStore (API 29+; на старых — Files).
 
-    Возвращает (content_uri_string | None). При любой ошибке — None.
+    Возвращает content:// URI (Python str). При любой ошибке — RuntimeError
+    с реальной причиной (раньше исключения молча проглатывались, и сохранение
+    «не происходило» без единого объяснения).
     """
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         context = PythonActivity.mActivity
         ContentValues = autoclass("android.content.ContentValues")
-        MediaStore = autoclass("android.provider.MediaStore")
         resolver = context.getContentResolver()
+
+        try:
+            BuildVersion = autoclass("android.os.Build$VERSION")
+            sdk = int(BuildVersion.SDK_INT)
+        except Exception:
+            sdk = 29  # по умолчанию — современный Android
+        if sdk >= 29:
+            try:
+                Downloads = autoclass("android.provider.MediaStore$Downloads")
+                target = Downloads.EXTERNAL_CONTENT_URI
+            except Exception:
+                Files = autoclass("android.provider.MediaStore$Files")
+                target = Files.getContentUri("external")
+        else:
+            Files = autoclass("android.provider.MediaStore$Files")
+            target = Files.getContentUri("external")
 
         values = ContentValues()
         values.put("display_name", filename)
         values.put("mime_type", "application/pdf")
-        values.put("relative_path", "Download/")
-        uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        if sdk >= 29:
+            values.put("relative_path", "Download/")
+        uri = resolver.insert(target, values)
         if uri is None:
-            return None
+            raise RuntimeError("MediaStore вернул пустой URI (вставка отклонена)")
         out = resolver.openOutputStream(uri)
         if out is None:
-            return None
+            raise RuntimeError("MediaStore не открыл поток для записи")
         try:
             with open(src_path, "rb") as f:
-                shutil.copyfileobj(f, out)
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)  # Python bytes -> Java byte[]
         finally:
-            out.close()
-        return uri.toString()
-    except Exception:
-        return None
+            try:
+                out.close()
+            except Exception:
+                pass
+        s = updater.as_py_str(uri.toString() if hasattr(uri, "toString") else uri)
+        if not s:
+            s = updater.as_py_str(uri)
+        if not s or not s.startswith("content://"):
+            raise RuntimeError("MediaStore вернул URI в неожиданном формате")
+        return s
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"{type(e).__name__}: {e}")
 
 
 def share_file_android(content_uri, filename):
-    """Открыть системный диалог «Поделиться» с PDF."""
+    """Открыть системный диалог «Поделиться» с PDF.
+
+    content_uri может быть content:// URI (Python str / pyjnius-строка) или
+    путём к файлу — pyjnius-объекты сюда прокидывать нельзя: они ломают
+    перегрузку Uri.parse. Ошибки — RuntimeError с причиной.
+    """
     from jnius import autoclass
     PythonActivity = autoclass("org.kivy.android.PythonActivity")
     context = PythonActivity.mActivity
@@ -117,16 +155,27 @@ def share_file_android(content_uri, filename):
 
     intent = Intent(Intent.ACTION_SEND)
     intent.setType("application/pdf")
-    if content_uri and content_uri.startswith("content://"):
-        uri = Uri.parse(content_uri)
+
+    s = updater.as_py_str(content_uri)
+    shared = False
+    if s and s.startswith("content://"):
+        uri = Uri.parse(s)  # чистая Python str — pyjnius видит верный тип
         intent.putExtra(Intent.EXTRA_STREAM, uri)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        shared = True
     else:
-        # fallback: файловая URI (может не сработать на Android 7+)
-        file_path = os.path.abspath(content_uri)
-        uri = Uri.parse("file://" + file_path)
-        intent.putExtra(Intent.EXTRA_STREAM, uri)
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        # fallback: файловая URI через Uri.fromFile (строковый file:// со
+        # пробелами/кириллицей — битая URI, плюс FileUriExposed на API 24+)
+        path = s or (content_uri if isinstance(content_uri, str) else None)
+        if path and os.path.exists(os.path.abspath(path)):
+            file_path = os.path.abspath(path)
+            File = autoclass("java.io.File")
+            uri = Uri.fromFile(File(file_path))
+            intent.putExtra(Intent.EXTRA_STREAM, uri)
+            shared = True
+    if not shared:
+        raise RuntimeError(
+            "нет корректного content:// URI — сначала сохраните документ на устройство")
     intent.putExtra(Intent.EXTRA_SUBJECT, "Обезличенный PDF")
     chooser = Intent.createChooser(intent, "Поделиться документом")
     chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -473,7 +522,7 @@ class AnonymizerScreen(BoxLayout):
 
     def _on_android_pdf_picked(self, path, display_name):
         if not path:
-            self.status_label.text = "Файл не выбран"
+            self.status_label.text = "Не удалось открыть документ (проверьте доступ к файлу)"
             return
         self._accept_input(path, display_name or os.path.basename(path))
 
@@ -572,21 +621,32 @@ class AnonymizerScreen(BoxLayout):
         filename = os.path.basename(self.output_path)
         # Android: MediaStore Downloads
         if platform == "android":
-            uri = save_copy_android(self.output_path, filename)
+            save_err = None
+            try:
+                uri = save_copy_android(self.output_path, filename)
+            except Exception as e:
+                uri = None
+                save_err = str(e)
             if uri:
                 self.shared_uri = uri
                 self.status_label.text = f"Сохранено в Downloads: {filename}"
                 return
-            # fallback: приватная папка приложения
+            # fallback: приватная папка приложения + честная причина ошибки
             try:
                 d = App.get_running_app().user_data_dir
                 dest = os.path.join(d, filename)
                 shutil.copy2(self.output_path, dest)
-                self.status_label.text = f"Сохранено: {dest}"
-                return
             except Exception as e:
-                self.status_label.text = f"Ошибка сохранения: {e}"
+                extra = f" (MediaStore: {save_err})" if save_err else ""
+                self.status_label.text = f"Ошибка сохранения: {e}{extra}"
                 return
+            self.shared_uri = None
+            extra = f" Причина сбоя Downloads: {save_err}" if save_err else ""
+            self.status_label.text = (
+                f"Не удалось записать в Downloads — файл сохранён в папке "
+                f"приложения: {dest}.{extra}"
+            )
+            return
         # Desktop: спросить, куда сохранить
         initial_name = os.path.basename(self.output_path)
         initial_dir = os.path.dirname(self.output_path) or base_save_dir()
@@ -607,8 +667,17 @@ class AnonymizerScreen(BoxLayout):
             return
         if platform == "android":
             try:
-                share_file_android(self.shared_uri or self.output_path,
-                                   os.path.basename(self.output_path))
+                target = updater.as_py_str(self.shared_uri)
+                if not target or not target.startswith("content://"):
+                    # нет валидного content:// URI (сохранение не выполнялось
+                    # или не удалось) — пробуем сохранить сейчас
+                    try:
+                        target = save_copy_android(self.output_path,
+                                                   os.path.basename(self.output_path))
+                        self.shared_uri = target
+                    except Exception:
+                        target = self.output_path  # file:// запасной путь
+                share_file_android(target, os.path.basename(self.output_path))
                 self.status_label.text = "Открыт системный диалог «Поделиться»"
                 return
             except Exception as e:
@@ -870,6 +939,11 @@ class AnonymizerScreen(BoxLayout):
     def on_update_pressed(self, *args):
         state = self._update_state
         if state in ("checking", "downloading"):
+            # раньше нажатие просто игнорировалось молча — показываем, что идёт
+            self.status_label.text = (
+                "Проверка обновлений уже выполняется — подождите…"
+                if state == "checking" else "Идёт загрузка обновления…"
+            )
             return
         if state == "available":
             self._start_download()
@@ -881,12 +955,33 @@ class AnonymizerScreen(BoxLayout):
             self.status_label.text = "Подождите, идёт обработка…"
             return
         if self._update_state == "checking":
-            return
+            started = getattr(self, "_update_check_started", 0.0)
+            if manual and started and time.time() - started > 45:
+                # проверка «залипла» (сеть недоступна и т.п.) — начинаем заново
+                self._update_state = "idle"
+            elif manual:
+                self.status_label.text = "Проверка обновлений уже выполняется — подождите…"
+                return
+            else:
+                return
         self._update_state = "checking"
+        self._update_check_started = time.time()
         self.update_btn.disabled = True
         self.update_btn.text = "Проверяю обновления…"
-        if manual:
-            self.status_label.text = "Проверяю обновления…"
+        self.status_label.text = "Проверяю обновления…"
+
+        # failsafe: если ответ не придёт за 45 с — сбрасываем «залипшее» состояние
+        def _failsafe(dt):
+            if self._update_state == "checking" and \
+                    time.time() - getattr(self, "_update_check_started", 0.0) >= 44:
+                self._update_state = "idle"
+                self.update_btn.disabled = False
+                self.update_btn.text = "🔄 Проверить обновления"
+                self.update_btn.background_color = (0.25, 0.25, 0.25, 1)
+                self.status_label.text = (
+                    "Проверка не завершилась вовремя (сеть недоступна?). "
+                    "Нажмите кнопку ещё раз.")
+        Clock.schedule_once(_failsafe, 45)
 
         def worker():
             err = None
@@ -894,30 +989,30 @@ class AnonymizerScreen(BoxLayout):
             try:
                 info = updater.check_for_update(APP_VERSION, strict=manual)
             except Exception as e:
-                err = str(e)
+                err = f"{type(e).__name__}: {e}"
             Clock.schedule_once(lambda dt: self._update_checked(info, err, manual))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _update_checked(self, info, err, manual):
-        self.update_btn.disabled = False
-        if info:
-            self._update_info = info
-            self._update_state = "available"
-            self.update_btn.text = f"⬇ Скачать и установить {info['tag']}"
-            self.update_btn.background_color = (0.85, 0.45, 0.1, 1)
-            self.status_label.text = f"Доступно обновление: {info['tag']}"
-            return
-        self._update_state = "idle"
-        self._update_info = None
-        self.update_btn.text = "🔄 Проверить обновления"
-        self.update_btn.background_color = (0.25, 0.25, 0.25, 1)
-        if manual:
+        try:
+            if info:
+                self._update_info = info
+                self._update_state = "available"
+                self.update_btn.text = f"⬇ Скачать и установить {info['tag']}"
+                self.update_btn.background_color = (0.85, 0.45, 0.1, 1)
+                self.status_label.text = f"Доступно обновление: {info['tag']}"
+                return
+            self._update_state = "idle"
+            self._update_info = None
+            self.update_btn.text = "🔄 Проверить обновления"
+            self.update_btn.background_color = (0.25, 0.25, 0.25, 1)
             if err:
                 self.status_label.text = f"Не удалось проверить обновления: {err}"
-            else:
+            elif manual:
                 self.status_label.text = f"У вас актуальная версия (v{APP_VERSION})"
-
+        finally:
+            self.update_btn.disabled = False
     def _start_download(self):
         info = self._update_info
         if not info:

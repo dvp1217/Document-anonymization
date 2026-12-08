@@ -18,7 +18,6 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +26,22 @@ import urllib.request
 RELEASES_API = "https://api.github.com/repos/dvp1217/Document-anonymization/releases/latest"
 RELEASES_PAGE = "https://github.com/dvp1217/Document-anonymization/releases/latest"
 USER_AGENT = "DocumentAnonymizer-Updater"
+
+
+def _platform():
+    """Платформа без жёсткой зависимости от kivy (для тестов и устойчивости)."""
+    try:
+        from kivy.utils import platform
+        return platform
+    except Exception:
+        p = sys.platform.lower()
+        if p.startswith("win"):
+            return "win"
+        if p == "darwin":
+            return "macosx"
+        if "android" in p:
+            return "android"
+        return "linux"
 
 
 def parse_version(s):
@@ -70,7 +85,7 @@ def check_for_update(current_version, timeout=10, strict=False):
     if not tag or not is_newer(tag, current_version):
         return None
 
-    from kivy.utils import platform
+    platform = _platform()
     want_ext = ".apk" if platform == "android" else (".exe" if platform == "win" else None)
     assets = data.get("assets") or []
     asset = None
@@ -157,7 +172,7 @@ def apply_update_windows(new_exe):
 
 def open_url(url):
     """Открыть URL системным способом (браузер / просмотрщик)."""
-    from kivy.utils import platform
+    platform = _platform()
     if platform == "android":
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -183,34 +198,98 @@ def open_url(url):
             return False
 
 
+def as_py_str(value):
+    """Надёжно привести значение pyjnius к чистой Python str.
+
+    pyjnius может возвращать java.lang.String прокси вместо str — тогда
+    Python-строковые операции (startswith и т.п.) падают. Нам везде нужен
+    именно `str`. Возвращает None, если значение превратить не удалось.
+    """
+    if value is None:
+        return None
+    if type(value) is str:
+        return value
+    try:
+        s = str(value)
+    except Exception:
+        return None
+    if s is None:
+        return None
+    s = s.strip()
+    if not s or s.startswith("<jnius") or s.startswith("<__main__"):
+        return None
+    return s
+
+
+def _mediastore_target():
+    """URI таблицы для записи в Downloads (MediaStore).
+
+    На API 29+ — MediaStore.Downloads, иначе — MediaStore.Files.
+    Возвращает (uri_object, use_relative_path: bool).
+    """
+    from jnius import autoclass
+    try:
+        BuildVersion = autoclass("android.os.Build$VERSION")
+        sdk = int(BuildVersion.SDK_INT)
+    except Exception:
+        sdk = 29  # по умолчанию считаем современный Android
+    if sdk >= 29:
+        try:
+            Downloads = autoclass("android.provider.MediaStore$Downloads")
+            return Downloads.EXTERNAL_CONTENT_URI, True
+        except Exception:
+            pass  # старый/урезанный Android: падаем в Files-таблицу
+    Files = autoclass("android.provider.MediaStore$Files")
+    return Files.getContentUri("external"), False
+
+
 def _save_apk_to_downloads(apk_path, display_name):
-    """Копирует APK в Downloads через MediaStore. Возвращает content:// URI или None."""
+    """Копирует APK в Downloads через MediaStore.
+
+    Возвращает content:// URI (Python str). При ошибке — RuntimeError
+    с причиной (раньше ошибка терялась и APK «не ставился молча»).
+    """
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         context = PythonActivity.mActivity
         ContentValues = autoclass("android.content.ContentValues")
-        MediaStore = autoclass("android.provider.MediaStore")
         resolver = context.getContentResolver()
 
         values = ContentValues()
         values.put("display_name", display_name)
         values.put("mime_type", "application/vnd.android.package-archive")
-        values.put("relative_path", "Download/")
-        uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        target, use_relative_path = _mediastore_target()
+        if use_relative_path:
+            values.put("relative_path", "Download/")
+        uri = resolver.insert(target, values)
         if uri is None:
-            return None
+            raise RuntimeError("MediaStore вернул пустой URI (вставка отклонена)")
         out = resolver.openOutputStream(uri)
         if out is None:
-            return None
+            raise RuntimeError("MediaStore не открыл поток для записи")
         try:
             with open(apk_path, "rb") as f:
-                shutil.copyfileobj(f, out)
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)   # Python bytes -> Java byte[]
         finally:
-            out.close()
-        return uri
-    except Exception:
-        return None
+            try:
+                out.close()
+            except Exception:
+                pass
+        s = as_py_str(uri.toString() if hasattr(uri, "toString") else uri)
+        if not s:
+            s = as_py_str(uri)
+        if not s or not s.startswith("content://"):
+            raise RuntimeError("MediaStore вернул URI в неожиданном формате")
+        return s
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"{type(e).__name__}: {e}")
 
 
 def apply_update_android(apk_path, display_name="DocumentAnonymizer-update.apk"):
@@ -218,23 +297,26 @@ def apply_update_android(apk_path, display_name="DocumentAnonymizer-update.apk")
 
     Требует одноразового доступа «Установка из неизвестных источников»
     для приложения; при любой неудаче открывает страницу релиза в браузере.
-    Возвращает (ok, message).
+    Возвращает (ok, message) с реальной причиной ошибки.
     """
-    uri = _save_apk_to_downloads(apk_path, display_name)
-    if uri is not None:
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            context = PythonActivity.mActivity
-            Intent = autoclass("android.content.Intent")
-            intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
-            intent.setDataAndType(uri, "application/vnd.android.package-archive")
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return True, "APK сохранён в Downloads. Откройте установщик для установки."
-        except Exception as e:
-            open_url(RELEASES_PAGE)
-            return False, f"Не удалось открыть установщик ({e}). Открыл страницу загрузки в браузере."
-    open_url(RELEASES_PAGE)
-    return False, "Не удалось сохранить APK. Открыл страницу загрузки в браузере."
+    try:
+        uri_str = _save_apk_to_downloads(apk_path, display_name)
+    except Exception as e:
+        open_url(RELEASES_PAGE)
+        return False, f"Не удалось сохранить APK ({e}). Открыл страницу загрузки в браузере."
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        context = PythonActivity.mActivity
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        uri = Uri.parse(uri_str)  # чистая Python str — перегрузки pyjnius не путаются
+        intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
+        intent.setDataAndType(uri, "application/vnd.android.package-archive")
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return True, "APK сохранён в Downloads. Откройте установщик для установки."
+    except Exception as e:
+        open_url(RELEASES_PAGE)
+        return False, f"Не удалось открыть установщик ({e}). Открыл страницу загрузки в браузере."

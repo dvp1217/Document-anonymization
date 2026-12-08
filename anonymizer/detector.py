@@ -13,6 +13,45 @@ import re
 from dataclasses import dataclass, asdict
 from .dictionaries import CITIES, STREET_TYPES, ORG_FORMS, STOP_WORDS
 
+# Предкомпилированные паттерны городов (иначе ~196 re.compile на каждую страницу).
+# Порядок обхода совпадает с исходным — результат детекции не меняется.
+_CITY_PATTERNS = None
+
+
+def _city_patterns():
+    global _CITY_PATTERNS
+    if _CITY_PATTERNS is None:
+        pats = []
+        for city in CITIES:
+            c = city.strip()
+            if len(c) < 4:
+                continue
+            parts = []
+            for w in c.split():
+                lw = len(w)
+                if lw >= 6:
+                    parts.append(re.escape(w[:-2]) + r"[а-яё]{0,6}")
+                elif lw == 5:
+                    parts.append(re.escape(w[:-1]) + r"[а-яё]{0,3}")
+                else:
+                    parts.append(re.escape(w))
+            try:
+                pats.append(re.compile(r"\b" + r"[\s\u00a0]+".join(parts) + r"\b"))
+            except Exception:
+                continue
+        _CITY_PATTERNS = tuple(pats)
+    return _CITY_PATTERNS
+
+
+# Паттерны, которые раньше компилировались на каждый вызов detect_entities
+_ORG_EXT = re.compile(
+    r"^[^\S\n]*\n(?:[ \t]*[А-ЯЁA-Z][А-ЯЁA-Z0-9/«»()&\- ]{2,58}[ \t]*(?:\n|$)){1,2}"
+)
+_STD_LINE = re.compile(
+    r"^(ГОСТ|СП|СНиП|СанПиН|ТУ|СТО|ВСН|ОСТ|ПНСТ|РД|ISO|DN|PN)\b", re.IGNORECASE)
+_TOK = re.compile(r"[^\s]+")
+_WS_ONLY = re.compile(r"[ \t\xa0]*")
+
 
 @dataclass
 class Entity:
@@ -40,7 +79,7 @@ _FIO_INIT = re.compile(
 )
 # ФИО в скобках/через слэш (типично для подписей): /Иванов И.И./
 _FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
-# Разрядка символов в CAD-подобных PDF: «Д .Г .» вместо «Д.Г.»
+# Разрядка символов в CAD-подобных PDF: «А .Б .» вместо «А.Б.»
 _SPACED_INITIALS = re.compile(
     r"(?<![А-ЯЁA-Z])[А-ЯЁ](?:\s*\.\s*[А-ЯЁ]){1,3}\s*\.?"
 )
@@ -59,7 +98,7 @@ _SURNAME_GUARD = {
     "комментарий", "примен", "коп", "подл", "взам", "добавление", "реконструкция",
     "возведение", "технологические", "решения", "требования", "замечания",
 }
-# Фамилия рядом с короткой датой в ячейке подписи: «Старостенко 06.25»
+# Фамилия рядом с короткой датой в ячейке подписи: «Фамилия 06.25»
 _SURNAME_DATE = re.compile(
     r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё.]{1,4})?[\s\u00a0]+\d{2}\.\d{2}(?:\.\d{2,4})?\b"
 )
@@ -70,7 +109,7 @@ _TITLE_MARKER = re.compile(
     r"н\.?\s*контр\w*|нач\w*\s+отд\w*)",
     re.IGNORECASE,
 )
-# Голые инициалы: «Д.Г», «Д. Г.», «Д.Г.»
+# Голые инициалы: «А.Б», «А. Б.», «А.Б.»
 _INITIALS = re.compile(r"(?<![А-ЯЁA-Z])[А-ЯЁ]\.\s?[А-ЯЁ]\.?")
 
 # Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом.
@@ -116,7 +155,7 @@ _ORG_CAPS_QUOTED = re.compile(
     r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-\r\n]{3,60}»"
     r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9 .\-\r\n]{3,60}\""
 )
-# Название в кавычках в любом регистре: «Энергопрогресс» (вне правовой формы)
+# Название в кавычках в любом регистре: «Название» (вне правовой формы)
 _ORG_QUOTED_ANYCASE = re.compile(
     r"«(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[А-ЯЁA-Z][^»]{2,80}»"
     r"|\"(?!ГОСТ(?![А-ЯЁ])|СНиП|СанПиН|СП|ТУ|СТО|РД|ВСН|ОСТ|ПНСТ)[А-ЯЁA-Z][^\"]{2,80}\""
@@ -187,11 +226,11 @@ _STREET = re.compile(
     r"\d{1,4}[\s\u00a0]?[А-Яа-яA-Za-z]?(?:[\s\u00a0]?/\s*[\s\u00a0]?\d{1,4}[А-Яа-яA-Za-z]?)?)?",
     re.IGNORECASE,
 )
-# Голый адрес без типа улицы: «по Зорге, 81а» (номер дома до 3 цифр, чтобы не ловить годы)
+# Голый адрес без типа улицы: «по Примерной, 12а» (номер дома до 3 цифр, чтобы не ловить годы)
 _STREET_PO = re.compile(
     r"\bпо[\s\u00a0]+[А-ЯЁ][а-яё]{2,}[\s\u00a0]*,?[\s\u00a0]*\d{1,3}[\s\u00a0]?[А-Яа-я]?(?:[\s\u00a0]?/[\s\u00a0]?\d{1,3}[А-Яа-я]?)?\b"
 )
-# Адрес «Улица, дом[литера]» без типа улицы: «Зорге, 60а», «Зорге,81а» (CAD)
+# Адрес «Улица, дом[литера]» без типа улицы: «Примерная, 60а», «Примерная,81а» (CAD)
 _STREET_BARE = re.compile(
     r"\b[А-ЯЁ][а-яё]{2,}\s*,\s*\d{1,4}\s*[А-Яа-я]?\b"
 )
@@ -310,7 +349,7 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if len(t) >= 3:
                 add(t, "fio", m.start(), m.end(), 0.75)
         # Фамилия рядом со словом-маркером должности (та же строка, ±2 слова):
-        # «Хусаинов ГИП», «Разраб. Савельева», «ГИП Хусаинов»
+        # «Фамилия ГИП», «Разраб. Фамилия», «ГИП Фамилия»
         _WIN = 40     # окно поиска слова (символов)
         _START = 15   # слово должно начинаться/заканчиваться в пределах 15 символов от маркера
         for mk in _MARKER_WORD.finditer(text):
@@ -336,7 +375,7 @@ def detect_entities(text: str, enabled_types=None) -> list:
                     continue
                 add(w, "fio", off, off + len(w), 0.72)
         # Должность-маркер (Разраб./Проверил/ГИП/…) + голые инициалы — только инициалы,
-        # которые не покрылись полными ФИО-правилами (напр. «Главный инж.: … Д.Г»)
+        # которые не покрылись полными ФИО-правилами (напр. «Главный инж.: … А.Б»)
         for mk in _TITLE_MARKER.finditer(text):
             window = text[mk.end(): mk.end() + 80]
             # только в пределах той же строки
@@ -359,25 +398,9 @@ def detect_entities(text: str, enabled_types=None) -> list:
             city = re.split(r"[,;.]", city)[0].strip()
             if len(city) >= 3 and not _is_stop(city):
                 add(city, "city", m.start(1), m.start(1) + len(city), 0.9)
-        # города по словарю (без префикса) — со склонением по основе слова:
-        # «Казань/Казани/Казанские», «Москва/Москве/Московской», «Нижний Новгород/Нижнем Новгороде»
-        for city in CITIES:
-            c = city.strip()
-            if len(c) < 4:
-                continue
-            parts = []
-            for w in c.split():
-                lw = len(w)
-                if lw >= 6:
-                    parts.append(re.escape(w[:-2]) + r"[а-яё]{0,6}")
-                elif lw == 5:
-                    parts.append(re.escape(w[:-1]) + r"[а-яё]{0,3}")
-                else:
-                    parts.append(re.escape(w))
-            try:
-                pat = re.compile(r"\b" + r"[\s\u00a0]+".join(parts) + r"\b")
-            except Exception:
-                continue
+        # города по словарю (без префикса) — со склонением по основе слова
+        # (именительный и падежные формы городов и областей)
+        for pat in _city_patterns():
             for m in pat.finditer(text):
                 # не дублировать, если уже найден с префиксом
                 if _overlaps(m.start(), m.end(), entities):
@@ -385,22 +408,17 @@ def detect_entities(text: str, enabled_types=None) -> list:
                 add(m.group(0), "city", m.start(), m.end(), 0.75)
 
     # --- Расширение организации на следующие строки КАПСОМ (фирменный блок под логотипом) ---
-    _org_ext = re.compile(
-        r"^[^\S\n]*\n(?:[ \t]*[А-ЯЁA-Z][А-ЯЁA-Z0-9/«»()&\- ]{2,58}[ \t]*(?:\n|$)){1,2}"
-    )
-    _std_line = re.compile(
-        r"^(ГОСТ|СП|СНиП|СанПиН|ТУ|СТО|ВСН|ОСТ|ПНСТ|РД|ISO|DN|PN)\b", re.IGNORECASE)
     extended = set()
     for e in entities:
         if e.type != "org":
             continue
         rest = text[e.end:e.end + 140]
-        m = _org_ext.match(rest)
+        m = _ORG_EXT.match(rest)
         if not m:
             continue
         seg = m.group(0)
         lines = [l for l in seg.split("\n") if l.strip()]
-        if any(_std_line.match(l.strip()) for l in lines):
+        if any(_STD_LINE.match(l.strip()) for l in lines):
             continue
         new_end = e.end + len(seg)
         # не задевать другие сущности
@@ -413,9 +431,7 @@ def detect_entities(text: str, enabled_types=None) -> list:
 
     # --- То же для текста без переносов строк (pypdfium2 не вставляет \n):
     # продлеваем org-сущность на следующие токены ВЕСЬ КАПС (фирменный блок
-    # под логотипом, «ИНЖЕНЕРНЫЙ ЦЕНТР ЭНЕРГОПРОГРЕСС» и т.п.)
-    _tok = re.compile(r"[^\s]+")
-    _ws_only = re.compile(r"[ \t\xa0]*")
+    # под логотипом — заголовок КАПСОМ в шапке документа и т.п.)
     for e in entities:
         if e.type != "org" or id(e) in extended:
             continue
@@ -423,9 +439,9 @@ def detect_entities(text: str, enabled_types=None) -> list:
         absorbed = 0
         new_end = e.end
         for _ in range(8):
-            m_ws = _ws_only.match(text, pos)
+            m_ws = _WS_ONLY.match(text, pos)
             pos = m_ws.end()
-            m = _tok.match(text, pos)
+            m = _TOK.match(text, pos)
             if not m:
                 break
             tok = m.group(0)
@@ -443,7 +459,7 @@ def detect_entities(text: str, enabled_types=None) -> list:
         # обрезаем хвостовые пробелы
         seg = text[e.end:new_end]
         lines = [l for l in seg.split("\n") if l.strip()]
-        if any(_std_line.match(l.strip()) for l in lines):
+        if any(_STD_LINE.match(l.strip()) for l in lines):
             continue
         if any(not (new_end <= o.start or e.end >= o.end)
                for o in entities if o is not e and o.start < new_end and o.end > e.end):
