@@ -21,7 +21,14 @@ from pypdf.generic import (
     TextStringObject,
 )
 
+from .pdf_drawings import is_compact_ink
+
 __all__ = ["scrub_text_outside_rects"]
+
+# Синий текст длиной не больше INK_TEXT_MAX_ADV (≈1–2 слова) считаем
+# подписью-«чернилами» и выкидываем; длинный синий текст на чертежах —
+# технические подписи («Т1, Т2 325х8-ППУ1-ПЭ») — сохраняем.
+INK_TEXT_MAX_ADV = 60.0
 
 
 # ---------- матрицы (столбец-вектор, PDF) ----------
@@ -298,6 +305,7 @@ class _Scrubber:
         fonts = self._fonts_of(resources)
 
         new_ops = []
+        path_pts = []  # точки текущего пути (для оценки размера «чернил»)
         for operands, operator in ops:
             op = _op_bytes(operator)
 
@@ -401,7 +409,9 @@ class _Scrubber:
                 ink_text = ((fill_paints and _is_ink(state.fill_color)) or
                             (stroke_paints and _is_ink(state.stroke_color)) or
                             (state.tr_mode == 0 and _is_ink(state.fill_color)))
-                if self._hit(p0, p1) or ink_text:
+                # короткий синий текст — подпись; длинный — техническая
+                # подпись на чертеже, её не трогаем
+                if self._hit(p0, p1) or (ink_text and w_adv <= INK_TEXT_MAX_ADV):
                     self.blanked += 1
                     new_ops.append(([ByteStringObject(b"")], b"Tj"))
                 else:
@@ -416,10 +426,38 @@ class _Scrubber:
                 stroke = op in ("S", "s", "B", "b", "B*", "b*")
                 ink = ((fill and _is_ink(state.fill_color)) or
                        (stroke and _is_ink(state.stroke_color)))
-                if ink:
-                    self.blanked += 1
-                    new_ops.append(([], b"n"))
-                    continue
+                if ink and path_pts:
+                    xs = [p[0] for p in path_pts]
+                    ys = [p[1] for p in path_pts]
+                    # только компактный штрих (подпись): трассы, размерные
+                    # линии и выноски крупнее — это содержимое чертежа
+                    if is_compact_ink(max(xs) - min(xs), max(ys) - min(ys)):
+                        self.blanked += 1
+                        new_ops.append(([], b"n"))
+                        path_pts = []
+                        continue
+                path_pts = []
+                new_ops.append((operands, operator)); continue
+
+            # точки текущего пути — чтобы на закрашивании оценить размер
+            if op in ("m", "l", "c", "v", "y"):
+                try:
+                    nums = [float(v) for v in operands]
+                    for i in range(0, len(nums) - 1, 2):
+                        path_pts.append((nums[i], nums[i + 1]))
+                except Exception:
+                    pass
+                new_ops.append((operands, operator)); continue
+            if op == "re":
+                try:
+                    x, y, w, h = (float(v) for v in operands[:4])
+                    path_pts.extend(((x, y), (x + w, y),
+                                     (x + w, y + h), (x, y + h)))
+                except Exception:
+                    pass
+                new_ops.append((operands, operator)); continue
+            if op == "n":
+                path_pts = []
                 new_ops.append((operands, operator)); continue
 
             if op == "Do":

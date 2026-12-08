@@ -79,13 +79,39 @@ _FIO_INIT = re.compile(
 )
 # ФИО в скобках/через слэш (типично для подписей): /Иванов И.И./
 _FIO_SLASH = re.compile(r"/\s*[^/\n]{2,60}?\s*/")
+
+
+def _slash_inner_is_fio(inner: str) -> bool:
+    """Содержимое между слэшами похоже на ФИО, а не на технический шифр.
+
+    /Иванов И.И./, /Петров П.П./ — да; /1 до ТК20-7/, /с №373, от ТК 20-7/,
+    / группа рабочей среды…032/, ∅273/400 — нет (цифры, строчные слова,
+    обозначения трасс). Раньше этот паттерн считал «фамилией» всё что
+    угодно между двумя слэшами и вырезал куски текста по 20–40 символов.
+    """
+    t = inner.strip()
+    if len(t) < 2 or len(t) > 60:
+        return False
+    if any(ch.isdigit() for ch in t):
+        return False
+    t = t.rstrip(". ").strip()
+    if len(t) < 2:
+        return False
+    if not (t[0].isalpha() and t[0].isupper()):
+        return False
+    if not t[-1].isalpha():
+        return False
+    # обязателен хотя бы один «фамильный» словообразный корень: Иванов, Петров
+    if not re.search(r"[А-ЯЁ][а-яё]{2,}", t):
+        return False
+    return not _is_stop(t)
 # Разрядка символов в CAD-подобных PDF: «А .Б .» вместо «А.Б.»
 _SPACED_INITIALS = re.compile(
     r"(?<![А-ЯЁA-Z])[А-ЯЁ](?:\s*\.\s*[А-ЯЁ]){1,3}\s*\.?"
 )
 # Слова-маркеры должностей в штампах (для поиска фамилии рядом)
 _MARKER_WORD = re.compile(
-    r"(?:ГИПП?|Разраб\.?|Проверил\w*|Н\s*\.\s*контр\w*|Н\.?контр\w*|"
+    r"(?:ГИПП?|Разраб\b\.?|Проверил\w*|Н\s*\.\s*контр\w*|Н\.?контр\w*|"
     r"главн\w*\s+инж\w*(?:\s+проекта)?|согласовал\w*|утвердил\w*)",
     re.IGNORECASE,
 )
@@ -98,9 +124,11 @@ _SURNAME_GUARD = {
     "комментарий", "примен", "коп", "подл", "взам", "добавление", "реконструкция",
     "возведение", "технологические", "решения", "требования", "замечания",
 }
-# Фамилия рядом с короткой датой в ячейке подписи: «Фамилия 06.25»
+# Фамилия рядом с короткой датой в ячейке подписи: «Фамилия 06.25».
+# Группы позволяют проверить дату (месяц ≤ 12) и саму «фамилию» — раньше
+# сюда попадали «Сборный 22.04» и другие технические подписи.
 _SURNAME_DATE = re.compile(
-    r"\b[А-ЯЁ][а-яё]{2,}(?:\s+[А-ЯЁ][а-яё.]{1,4})?[\s\u00a0]+\d{2}\.\d{2}(?:\.\d{2,4})?\b"
+    r"\b([А-ЯЁ][а-яё]{2,})(?:\s+([А-ЯЁ][а-яё.]{1,4}))?[\s\u00a0]+(\d{2})\.(\d{2})(?:\.(\d{2,4}))?\b"
 )
 # Маркер должности в блоке подписи/утверждения (для поиска инициалов рядом)
 _TITLE_MARKER = re.compile(
@@ -111,6 +139,12 @@ _TITLE_MARKER = re.compile(
 )
 # Голые инициалы: «А.Б», «А. Б.», «А.Б.»
 _INITIALS = re.compile(r"(?<![А-ЯЁA-Z])[А-ЯЁ]\.\s?[А-ЯЁ]\.?")
+# Фамилия, стоящая в штампе отдельной строкой: «…ПодписьДата / Савельева /
+# 06.25 … Коровкин …». В раскладке pdfminer (fallback-бэкенд на Android) такие
+# фамилии не попадают в общие правила ФИО — рядом нет ни имени, ни отчества,
+# ни даты в одной строке, только слово-маркер должности где-то выше.
+_STAMP_SURNAME = re.compile(r"\n[ \u00a0]*([А-ЯЁ][а-яё]{3,})[ \u00a0]*\n")
+_STAMP_DATE = re.compile(r"\b\d{2}\.\d{2}\b")
 
 # Организации: ООО «...», АО "...", ИП Иванов..., «...» с контекстом.
 # Длинные формулировки первыми; связь \s (включая переносы строк).
@@ -171,6 +205,14 @@ _ORG_CONTEXT = re.compile(
     r"[\s\u00a0]*(?:«[^»]{2,80}»|\"[^\"]{2,80}\")",
     re.IGNORECASE,
 )
+# Контекст непосредственно перед открывающей кавычкой: номер документа/ГОСТ
+# (ГОСТ, СНиП, приказ, «Таможенного союза», программное обеспечение…) —
+# значит в кавычках название документа, а не организации.
+_DOC_QUOTE_CTX = re.compile(
+    r"(?:ГОСТ|СНиП|СанПиН|ТР\s*ТС|\bРД\b|\bПД\b|\bСП\s|приказ\w*|регламент\w*"
+    r"|союза|программ\w*|каталог\w*|стандарт\w*|справочник\w*|№"
+    r"|\d+\.\d+\.\d+|\d+-\d+)\s*$"
+)
 
 # Реквизиты
 _REQUISITES = [
@@ -193,14 +235,17 @@ _CITY_PREFIX = re.compile(
     r"\b(?:г\.|город|гор\.|в\s+г\.|в\s+городе)\s*([А-ЯЁ][А-Яа-яЁё\- ]{1,40})",
     re.IGNORECASE,
 )
-# Подписи
+# Подписи. Каждое правило — (паттерн, проверка_внутреннего_текста):
+# второй элемент True — содержимое между слэшами должно быть похоже на ФИО
+# (иначе ловятся технические обозначения вида «ТК20-7/1 … ТК20-7/2»).
+# «Подпись Дата» — заголовок колонки в штампе, а не подпись: не маскируем.
 _SIGNATURE = [
-    re.compile(r"\bподпис\w*\b[^\n]{0,60}", re.IGNORECASE),
-    re.compile(r"/\s*[А-ЯЁA-Z][^/\n]{1,60}\s*/"),
-    re.compile(r"_{3,}\s*(?:/[^\n]{0,40}/)?"),
-    re.compile(r"\bМ\.П\.\b"),
-    re.compile(r"\bподписано\b[^\n]{0,40}", re.IGNORECASE),
-    re.compile(r"\bподписал\w*\b[^\n]{0,40}", re.IGNORECASE),
+    (re.compile(r"\bподпис\w*\b(?!\s*дат)[^\n]{0,60}", re.IGNORECASE), False),
+    (re.compile(r"/\s*[А-ЯЁA-Z][^/\n]{1,60}\s*/"), True),
+    (re.compile(r"_{3,}\s*(?:/[^\n]{0,40}/)?"), False),
+    (re.compile(r"\bМ\.П\.\b"), False),
+    (re.compile(r"\bподписано\b[^\n]{0,40}", re.IGNORECASE), False),
+    (re.compile(r"\bподписал\w*\b[^\n]{0,40}", re.IGNORECASE), False),
 ]
 
 # Электронная подпись: видимые реквизиты сертификата/штампа КЭП
@@ -279,16 +324,28 @@ def detect_entities(text: str, enabled_types=None) -> list:
 
     # --- Организации ---
     if "org" in enabled_types:
+        _QUOTED_PATS = (_ORG_QUOTED, _ORG_CAPS_QUOTED, _ORG_QUOTED_ANYCASE)
         for pat in (_ORG_QUOTED, _ORG_WORD, _ORG_FILIAL, _ORG_CAPS_QUOTED, _ORG_CONTEXT, _ORG_QUOTED_ANYCASE):
             for m in pat.finditer(text):
+                # Названия документов/нормативов в кавычках («Об утверждении
+                # правил…», «Тепловые сети» к ГОСТ) — не организации: если
+                # непосредственно перед кавычками стоит номер/ГОСТ/приказ —
+                # пропускаем. «Филиал …», «членов …» — перед кавычками
+                # стоит само слово-организация, оно под защиту не попадает.
+                if pat in _QUOTED_PATS:
+                    pre = text[max(0, m.start() - 60):m.start()]
+                    if _DOC_QUOTE_CTX.search(pre):
+                        continue
                 add(m.group(0), "org", m.start(), m.end(), 0.95)
 
     # --- Подписи (+ электронная подпись КЭП, если включена галочка) ---
     if "signature" in enabled_types or "epk" in enabled_types:
-        for pat in _SIGNATURE:
+        for pat, check_fio in _SIGNATURE:
             if pat is None:
                 continue
             for m in pat.finditer(text):
+                if check_fio and not _slash_inner_is_fio(m.group(0).strip("/ ").strip()):
+                    continue
                 add(m.group(0), "signature", m.start(), m.end(), 0.9)
     if "epk" in enabled_types:
         for m in _EP_STAMP.finditer(text):
@@ -310,13 +367,26 @@ def detect_entities(text: str, enabled_types=None) -> list:
     # --- ФИО ---
     if "fio" in enabled_types:
         for m in _SURNAME_DATE.finditer(text):
+            a, b = int(m.group(3)), int(m.group(4))
+            # «Фамилия 06.25» (ММ.ГГ) или «Фамилия 22.04» (ДД.ММ): первый
+            # номер — месяц или день, второй — год или месяц. Невалидная
+            # пара (напр. 45.99) — техническая подпись, не дата подписи.
+            if a > 31 or (a > 12 and b > 12):
+                continue
+            w1 = m.group(1).lower()
+            if w1 in _SURNAME_GUARD or w1 in STOP_WORDS:
+                continue
             add(m.group(0), "fio", m.start(), m.end(), 0.7)
         for m in _FIO_SLASH.finditer(text):
             inner = m.group(0).strip("/ ").strip()
-            if len(inner) >= 4 and not _is_stop(inner):
+            if len(inner) >= 4 and not _is_stop(inner) and _slash_inner_is_fio(inner):
                 add(m.group(0), "fio", m.start(), m.end(), 0.9)
         for m in _FIO_INIT.finditer(text):
             t = m.group(0).strip()
+            # «З.З. Ду300» — шифр изделия, а не инициалы: не трогаем коды,
+            # где после инициалов сразу идёт цифра.
+            if m.end() < len(text) and text[m.end()].isdigit():
+                continue
             if not _is_stop(t):
                 add(t, "fio", m.start(), m.end(), 0.88)
         for m in _FIO_FULL.finditer(text):
@@ -330,7 +400,10 @@ def detect_entities(text: str, enabled_types=None) -> list:
                 left += 1
             while right >= left and words[right].group(0).lower() in STOP_WORDS:
                 right -= 1
-            if right - left + 1 < 2:
+            trimmed = left > 0 or right < len(words) - 1
+            if left > right:
+                continue
+            if right - left + 1 < 2 and not trimmed:
                 continue
             s = m.start() + words[left].start()
             e = m.start() + words[right].end()
@@ -340,14 +413,46 @@ def detect_entities(text: str, enabled_types=None) -> list:
             if _is_stop(t):
                 continue
             words_list = t.split()
-            if len(words_list) < 2:
+            if len(words_list) < 1:
                 continue
+            if len(words_list) == 1:
+                # Одиночное слово — только если это ФИО после вырезанной роли:
+                # «Коровкин⏎Нач» → «Коровкин», «Проверил⏎Охотин» → «Охотин».
+                # «Нет⏎Управление» (оба слова — не ФИО) не трогаем; короткие
+                # слова («Нет», «Все») — тоже.
+                if not trimmed or len(words_list[0]) < 4:
+                    continue
             add(t, "fio", s, e, 0.8)
         # Разряженные инициалы CAD: «Д .Г .» / «Д . Г.»
         for m in _SPACED_INITIALS.finditer(text):
             t = m.group(0).strip()
-            if len(t) >= 3:
+            # Инициалы пишутся с точками: «Д .Г .», «И . И .». «Э .  В» без
+            # точки и «Ц .П .065» (сразу цифра) — не ФИО, а обозначения.
+            if len(t) >= 3 and t.endswith("."):
+                if m.end() < len(text) and text[m.end()].isdigit():
+                    continue
                 add(t, "fio", m.start(), m.end(), 0.75)
+        # Фамилия отдельной строкой в блоке подписи (раскладка pdfminer):
+        # «… Лист №док ПодписьДата \n Савельева \n 06.25 …». Требуем маркер
+        # должности неподалёку и дату подписи с одной из сторон — без этого
+        # правило может принять за фамилию обычное слово из текста.
+        for m in _STAMP_SURNAME.finditer(text):
+            w0 = m.group(1)
+            low = w0.lower()
+            if low in STOP_WORDS or low in _SURNAME_GUARD:
+                continue
+            if _MARKER_WORD.fullmatch(w0):
+                continue
+            before = text[max(0, m.start() - 300):m.start()]
+            after = text[m.end():m.end() + 300]
+            if not _MARKER_WORD.search(before) or "Подпись" not in before:
+                continue
+            if not (_STAMP_DATE.search(before) or _STAMP_DATE.search(after)):
+                continue
+            s_m, e_m = m.start(1), m.end(1)
+            if _overlaps(s_m, e_m, entities):
+                continue
+            add(w0, "fio", s_m, e_m, 0.8)
         # Фамилия рядом со словом-маркером должности (та же строка, ±2 слова):
         # «Фамилия ГИП», «Разраб. Фамилия», «ГИП Фамилия»
         _WIN = 40     # окно поиска слова (символов)

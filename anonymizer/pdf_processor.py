@@ -15,7 +15,7 @@ import re
 from .ai_engine import LocalAIEngine
 from .pdf_overlay import build_overlay_pdf
 from .pdf_text import extract_pages_info, rects_for_span, extract_pages_images_info, rect_display_to_raw
-from .pdf_drawings import extract_ink_rects
+from .pdf_drawings import extract_ink_rects, INK_MAX_DIM, INK_MAX_AREA
 
 
 def _is_ink_color(col):
@@ -98,10 +98,22 @@ def _drawing_bounds(d):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _graphics_rects(page):
-    """Ключевые графические элементы (эмблемы, подписи-чёрнила) на странице."""
+# Порог «маленького» изображения: доля от площади страницы. Логотипы,
+# печати, подписи (≤1% площади) удаляем; планы, карты, сканы (20%+)
+# сохраняем — на них лежат технические подписи и обозначения.
+# Пороги «чёрнил» (INK_MAX_DIM, INK_MAX_AREA) — в pdf_drawings.
+IMAGE_MAX_FRAC = 0.10
+
+
+def _image_rects(page):
+    """Небольшие изображения (логотипы, печати, подписи-картинки).
+
+    Крупные изображения (планы, карты, скан-страницы, > IMAGE_MAX_FRAC
+    площади страницы) не возвращаются — они остаются в документе.
+    """
     import pymupdf as fitz
     rects = []
+    page_area = abs(page.rect.width * page.rect.height)
     try:
         for info in page.get_image_info():
             bbox = info.get("bbox") if isinstance(info, dict) else None
@@ -111,10 +123,25 @@ def _graphics_rects(page):
                 r = fitz.Rect(bbox)
             except Exception:
                 continue
-            if r.width >= 2 and r.height >= 2:
-                rects.append(r)
+            if r.width < 2 or r.height < 2:
+                continue
+            if page_area and (r.width * r.height) > IMAGE_MAX_FRAC * page_area:
+                continue
+            rects.append(r)
     except Exception:
         pass
+    return rects
+
+
+def _ink_rects(page):
+    """Компактные «чернильные» графические элементы — подписи, росчерки.
+
+    Крупные синие фигуры (трассы трубопроводов, размерные линии,
+    выноски на планах) не трогаем: раньше их удаляли как «подписи»
+    и на чертежах пропадала вся трасса.
+    """
+    import pymupdf as fitz
+    rects = []
     try:
         for d in page.get_drawings():
             if _is_ink_color(d.get("color")) or _is_ink_color(d.get("fill")):
@@ -123,8 +150,13 @@ def _graphics_rects(page):
                     r = fitz.Rect(b[0], b[1], b[2], b[3])
                 else:
                     r = fitz.Rect(d.get("rect"))
-                if r.width > 1.5 and r.height > 1.5:
-                    rects.append(r)
+                if r.width <= 1.5 or r.height <= 1.5:
+                    continue
+                if max(r.width, r.height) > INK_MAX_DIM:
+                    continue
+                if r.width * r.height > INK_MAX_AREA:
+                    continue
+                rects.append(r)
     except Exception:
         pass
     return rects
@@ -200,18 +232,31 @@ class PDFProcessor:
                     graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                     text=fitz.PDF_REDACT_TEXT_REMOVE,
                 )
-            # эмблемы/логотипы (изображения) и «чернильные» графические элементы
+            # эмблемы/логотипы (небольшие изображения) и «чернильные» подписи
             if graphics_on:
-                gfx = _graphics_rects(page)
-                for r in gfx:
-                    page.add_redact_annot(r, fill=(1, 1, 1))
-                graphics_total += len(gfx)
-                # Проход 2: удаляем изображения и чернила ВМЕСТЕ с пересекающимся текстом
-                # (по просьбе пользователя — безопаснее; текст подписи-сноски может быть удалён).
-                # Если на странице нечего удалять — pass 2 пропускаем целиком.
-                if gfx:
+                imgs = _image_rects(page)
+                inks = _ink_rects(page)
+                # Проход 2а: удаляем только небольшие изображения (логотипы,
+                # печати, картинки-подписи). Крупные (планы, карты, сканы)
+                # сохраняем целиком — на них технические подписи и обозначения.
+                if imgs:
+                    for r in imgs:
+                        page.add_redact_annot(r, fill=(1, 1, 1))
+                    graphics_total += len(imgs)
                     page.apply_redactions(
                         images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                        text=fitz.PDF_REDACT_TEXT_REMOVE,
+                    )
+                # Проход 2б: удаляем только компактные «чернильные» подписи.
+                # images=NONE — пересекающиеся крупные изображения не трогаем
+                # (синяя подпись поверх плана не удаляет план).
+                if inks:
+                    for r in inks:
+                        page.add_redact_annot(r, fill=(1, 1, 1))
+                    graphics_total += len(inks)
+                    page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
                         graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
                         text=fitz.PDF_REDACT_TEXT_REMOVE,
                     )
@@ -258,12 +303,17 @@ class PDFProcessor:
             if enabled_types and "graphics" in enabled_types:
                 try:
                     from pypdfium2 import raw as pdfium_c
+                    page_area = w * h
                     for obj in page.get_objects():
                         try:
                             if obj.get_type() == pdfium_c.FPDF_PAGEOBJ_IMAGE:
                                 l, b, r, t = obj.get_bounds()
-                                rects.append((min(l, r), min(b, t),
-                                              abs(r - l), abs(t - b)))
+                                iw, ih = abs(r - l), abs(t - b)
+                                # Крупные изображения (планы, карты, сканы)
+                                # сохраняем — порог как в PyMuPDF-бэкенде.
+                                if page_area > 0 and iw * ih > IMAGE_MAX_FRAC * page_area:
+                                    continue
+                                rects.append((min(l, r), min(b, t), iw, ih))
                         except Exception:
                             continue
                 except Exception:
@@ -344,7 +394,12 @@ class PDFProcessor:
                 total += 1
                 summary[ent.type] = summary.get(ent.type, 0) + 1
             if graphics_on:
-                gfx_rects = page_images.get(pno, []) + page_ink.get(pno, [])
+                # Крупные изображения (планы, карты, сканы) не закрашиваем —
+                # порог тот же, что в PyMuPDF-бэкенде (IMAGE_MAX_FRAC).
+                page_area = w * h
+                imgs = [r for r in page_images.get(pno, [])
+                        if page_area <= 0 or (r[2] * r[3]) <= IMAGE_MAX_FRAC * page_area]
+                gfx_rects = imgs + page_ink.get(pno, [])
                 rects.extend(gfx_rects)
                 if gfx_rects:
                     summary["graphics"] = summary.get("graphics", 0) + len(gfx_rects)

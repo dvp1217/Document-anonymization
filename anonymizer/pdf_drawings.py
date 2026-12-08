@@ -45,6 +45,19 @@ def _is_ink(rgb):
     return (b - max(r, g)) >= 0.10 and b >= 0.25 and r <= 0.75
 
 
+# Порог «чёрнил» подписи: компактный штрих (не длиннее INK_MAX_DIM по
+# стороне и не больше INK_MAX_AREA). Синие линии трасс, размерные линии
+# и выноски на чертежах крупнее — их удалять нельзя: это содержимое
+# документа, а не подпись. Общие константы для всех бэкендов.
+INK_MAX_DIM = 250.0
+INK_MAX_AREA = 15000.0
+
+
+def is_compact_ink(w, h):
+    """Подходит ли прямоугольник под «подпись чернилами» по размеру."""
+    return max(w, h) <= INK_MAX_DIM and (w * h) <= INK_MAX_AREA
+
+
 def _cubic_extrema(p0, p1, p2, p3):
     """Точные экстремумы кубической кривой Безье внутри (0, 1) по обеим осям."""
     ts = []
@@ -231,7 +244,7 @@ def extract_ink_rects(input_path):
                     corners = [_pt(x, y), _pt(x + w, y), _pt(x + w, y + h), _pt(x, y + h)]
                     xs = [p[0] for p in corners]; ys = [p[1] for p in corners]
                     x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-                    if (x1 - x0) >= 1.5 and (y1 - y0) >= 1.5:
+                    if (x1 - x0) >= 1.5 and (y1 - y0) >= 1.5 and is_compact_ink(x1 - x0, y1 - y0):
                         corners2 = [point_raw_to_display((px + mb_ox, py + mb_oy), raw_w, raw_h, rotation)
                                     for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
                         xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
@@ -244,7 +257,9 @@ def extract_ink_rects(input_path):
                     if bounds is not None:
                         x0, y0, w_b, h_b = bounds
                         x1, y1 = x0 + w_b, y0 + h_b
-                        if w_b >= 1.5 and h_b >= 1.5:
+                        # только компактный штрих (подпись): крупные синие
+                        # линии трасс/размерные линии не трогаем
+                        if w_b >= 1.5 and h_b >= 1.5 and is_compact_ink(w_b, h_b):
                             corners2 = [point_raw_to_display((px + mb_ox, py + mb_oy), raw_w, raw_h, rotation)
                                         for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
                             xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
