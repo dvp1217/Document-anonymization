@@ -58,12 +58,68 @@ def is_newer(remote, current):
     return parse_version(remote) > parse_version(current)
 
 
+def _verify_contexts():
+    """SSL-контексты для проверки TLS: бандл certifi → системный CA.
+
+    На Android у python-for-android обычно нет системных CA — помогает certifi,
+    если сеть не перехватывает https. На Windows/Linux с перехватывающим
+    прокси работает системный магазин. Отключение проверки недопустимо —
+    обновление скачивает исполняемый файл.
+    """
+    ctxs = []
+    try:
+        import ssl
+        try:
+            import certifi
+            ctxs.append(ssl.create_default_context(cafile=certifi.where()))
+        except Exception:
+            pass
+        try:
+            ctxs.append(ssl.create_default_context())
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return ctxs
+
+
+def _urlopen(req, timeout):
+    """urlopen с проверкой TLS: certifi → системный магазин.
+
+    Любые ошибки сертификата после обеих попыток превращаются в понятное
+    сообщение о перехвате https в сети, остальные ошибки (HTTP-коды и т.п.)
+    отдаём как есть.
+    """
+    import ssl
+    import urllib.error
+    last = None
+    for ctx in _verify_contexts():
+        try:
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        except urllib.error.URLError as e:
+            reason = str(getattr(e, "reason", e))
+            if any(s in reason for s in ("CERTIFICATE_VERIFY_FAILED",
+                                         "certificate verify failed",
+                                         "unable to get local issuer")):
+                last = e
+                continue
+            raise
+        except ssl.SSLError as e:
+            last = e
+            continue
+    if last is not None:
+        raise RuntimeError(
+            "не удалось проверить TLS-сертификат — возможно, сеть перехватывает https. "
+            f"Подробности: {last}")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _http_get(url, timeout=10):
     req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _urlopen(req, timeout) as r:
         return r.read()
 
 
@@ -107,7 +163,7 @@ def check_for_update(current_version, timeout=10, strict=False):
 
 def download_file(url, dest, progress=None, timeout=120, chunk_size=65536):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _urlopen(req, timeout) as r:
         try:
             total = int(r.headers.get("Content-Length") or 0)
         except Exception:
@@ -257,7 +313,9 @@ def _save_apk_to_downloads(apk_path, display_name):
         resolver = context.getContentResolver()
 
         values = ContentValues()
-        values.put("display_name", display_name)
+        # Колонка MediaStore — "_display_name" (MediaStore.MediaColumns.DISPLAY_NAME),
+        # не "display_name": иначе insert падает с IllegalArgumentException
+        values.put("_display_name", display_name)
         values.put("mime_type", "application/vnd.android.package-archive")
         target, use_relative_path = _mediastore_target()
         if use_relative_path:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.7 — обезличивание PDF локально.
+"""Document Anonymizer v1.0.8 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
@@ -36,7 +36,7 @@ from anonymizer.ai_engine import LocalAIEngine
 import updater
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -106,7 +106,9 @@ def save_copy_android(src_path, filename):
             target = Files.getContentUri("external")
 
         values = ContentValues()
-        values.put("display_name", filename)
+        # Колонка MediaStore — "_display_name" (MediaStore.MediaColumns.DISPLAY_NAME),
+        # не "display_name": иначе insert падает с IllegalArgumentException
+        values.put("_display_name", filename)
         values.put("mime_type", "application/pdf")
         if sdk >= 29:
             values.put("relative_path", "Download/")
@@ -635,12 +637,20 @@ class AnonymizerScreen(BoxLayout):
             try:
                 d = App.get_running_app().user_data_dir
                 dest = os.path.join(d, filename)
-                shutil.copy2(self.output_path, dest)
+                if os.path.abspath(dest) != os.path.abspath(self.output_path):
+                    shutil.copy2(self.output_path, dest)
             except Exception as e:
                 extra = f" (MediaStore: {save_err})" if save_err else ""
                 self.status_label.text = f"Ошибка сохранения: {e}{extra}"
                 return
             self.shared_uri = None
+            if os.path.abspath(dest) == os.path.abspath(self.output_path):
+                extra = f" Причина сбоя Downloads: {save_err}" if save_err else ""
+                self.status_label.text = (
+                    f"Не удалось записать в Downloads — файл остался в её папке "
+                    f"приложения: {dest}.{extra}"
+                )
+                return
             extra = f" Причина сбоя Downloads: {save_err}" if save_err else ""
             self.status_label.text = (
                 f"Не удалось записать в Downloads — файл сохранён в папке "
