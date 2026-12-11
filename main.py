@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Document Anonymizer v1.0.9 — обезличивание PDF локально.
+"""Document Anonymizer v1.1 — обезличивание PDF локально.
 
 Функции:
   1. Открыть PDF, закрасить белым (пустые места) подписи, ФИО, организации
-     и реквизиты, города, улицы.
+     и реквизиты, города, улицы, денежные суммы.
   2. Сохранить на устройство + поделиться (Android Intent / Windows Explorer).
   3. Работает локально, локальный ИИ (без интернета).
 
@@ -36,7 +36,7 @@ from anonymizer.ai_engine import LocalAIEngine
 import updater
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.1"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",
@@ -45,6 +45,7 @@ TYPE_LABELS = {
     "city": "Города",
     "street": "Улицы и адреса",
     "signature": "Подписи",
+    "money": "Денежные суммы",
     "graphics": "Подписи и логотипы (изображения/векторная графика)",
 }
 

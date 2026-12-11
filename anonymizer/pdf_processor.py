@@ -23,6 +23,149 @@ from .graphics_guard import (
 )
 
 
+def _entity_rects(page, seg, tp):
+    """Найти прямоугольники для сущности (её исходный фрагмент из текста страницы).
+
+    Цепочка: всё вхождение целиком → построчные фрагменты → по словам
+    (≥4 символов). search_for не всегда стыкует слова через перенос строки
+    («Нижнем \nНовгороде»), поэтому нужен пословный запасной вариант —
+    иначе часть сущности остаётся открытой.
+    """
+    def norm(s):
+        return re.sub(r"\s+", " ", s).strip()
+
+    def slot_h(rect_list, default=16.0):
+        hs = [r.y1 - r.y0 for r in rect_list] or [default]
+        return max(min(hs), 4.0)
+
+    def coherent_hits(per_hits, max_jump):
+        """Оставить только вхождения, которые образуют связную цепочку
+        (строки одной многострочной сущности лежат в одном текстовом блоке).
+        Все допустимые цепочки объединяются, чтобы не потерять повторные
+        вхождения; вхождения вне всякой цепочки отбрасываются."""
+        per_hits = [list(h) for h in per_hits if h]
+        if not per_hits:
+            return []
+        if len(per_hits) == 1:
+            return list(per_hits[0])
+        out, seen = [], set()
+
+        def rec(i, chosen):
+            if i == len(per_hits):
+                for r in chosen:
+                    key = (round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1))
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(r)
+                return
+            for r in per_hits[i]:
+                if chosen:
+                    p = chosen[-1]
+                    if abs((r.y0 + r.y1) * 0.5 - (p.y0 + p.y1) * 0.5) > max_jump:
+                        continue
+                rec(i + 1, chosen + [r])
+
+        rec(0, [])
+        return out
+
+    rects = []
+    whole = norm(seg)
+    has_newlines = bool(re.search(r"\n", seg))
+    if whole and not has_newlines:
+        # однострочная сущность: все вхождения валидны (повторы одного и
+        # того же текста на странице — тоже персональные данные)
+        rects += page.search_for(whole, textpage=tp)
+    # многострочные: только пословные фрагменты со связными цепочками
+    if rects:
+        return rects
+    parts = []
+    for part in re.split(r"\n+", seg):
+        part = norm(part)
+        if len(part) >= 2:
+            parts.append(part)
+    if len(parts) > 1:
+        per = [page.search_for(p, textpage=tp) for p in parts]
+        max_jump = 4.0 * slot_h([r for hits in per for r in hits])
+        chain = coherent_hits(per, max_jump)
+        # ни одна строка сущности не привязывается к связному блоку →
+        # кандидат «сшит» произвольно («Ахметов» + «Ведомость» из таблицы) —
+        # вычерчивать нечего; чистые однострочные сущности ловятся отдельно
+        return chain
+    if len(parts) == 1:
+        rects += page.search_for(parts[0], textpage=tp)
+        return rects
+    words = [w for w in whole.split() if len(w) >= 4]
+    if words:
+        per = [page.search_for(w, textpage=tp) for w in words]
+        rects = coherent_hits(per, 4.0 * slot_h([r for hits in per for r in hits]))
+        return rects
+    return rects
+
+
+def _line_bands(page):
+    """Слоты текстовых строк страницы: (x0, y0, x1, y1) в display-координатах.
+
+    search_for возвращает прямоугольники высотой в слот шрифта (у этого PDF
+    ~16.6 при интерлиньяже 13.7): верх/низ каждого прямоугольника залезают на
+    соседние строки, и apply_redactions вырезает чужие глифы (белые дырки
+    в соседних словах). Поэтому прямоугольники сущностей сужаем до
+    «чернильной» полосы своей строки.
+    """
+    try:
+        d = page.get_text("dict")
+    except Exception:
+        return []
+    lines = []
+    for block in d.get("blocks", []):
+        for line in block.get("lines", []):
+            bb = line.get("bbox")
+            if not bb:
+                continue
+            text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+            if not text:
+                continue
+            lines.append((bb[0], bb[1], bb[2], bb[3]))
+    return lines
+
+
+def _shrink_to_line_bands(rect, lines):
+    """Разбить rect на полосы по строкам и сузить по вертикали.
+
+    Многострочное вхождение (выделение на 2+ строки) даёт по полосе на строку.
+    Если строк не нашлось — возвращаем rect без изменений.
+    """
+    import pymupdf as fitz
+    out = []
+    rect_h = rect.y1 - rect.y0
+    for (lx0, ly0, lx1, ly1) in lines:
+        if lx1 <= rect.x0 or lx0 >= rect.x1:
+            continue
+        y0, y1 = max(rect.y0, ly0), min(rect.y1, ly1)
+        overlap = y1 - y0
+        if overlap <= 0:
+            continue
+        slot = max(ly1 - ly0, 1.0)
+        # строка считается «своей» только при существенном вертикальном
+        # перекрытии: иначе полоса на строке соседей вырезала бы их глифы
+        if overlap < 0.4 * rect_h and overlap < 0.6 * slot:
+            continue
+        # гигантская «строка» — это повёрнутый текст (водяной знак
+        # «ДЛЯ СОГЛАСОВАНИЯ»): полоса на всю высоту листа уничтожает страницу
+        if slot > 2.2 * rect_h:
+            continue
+        inset = min(max(0.16 * slot, 2.0), 6.0)
+        ny0, ny1 = ly0 + inset, ly1 - inset
+        if ny1 - ny0 < 2.0:
+            pad = (ly1 - ly0) * 0.25
+            ny0, ny1 = ly0 + pad, ly1 - pad
+        nx0, nx1 = max(rect.x0, lx0), min(rect.x1, lx1)
+        if nx1 - nx0 >= 1.0:
+            out.append(fitz.Rect(nx0, ny0, nx1, ny1))
+    if not out:
+        return [rect]
+    return out
+
+
 def _is_ink_color(col):
     """Похоже ли на чернила (синяя/фиолетовая ручка), а не на чёрную печать/таблицу."""
     if not col:
@@ -121,7 +264,7 @@ def _signature_zones_fitz(page, pad=60.0):
         return []
     word_rects = [(w[0], w[1], w[2], w[3], w[4]) for w in words]
     try:
-        return anchor_zones(word_rects, pad=pad)
+        return anchor_zones(word_rects, pad=pad, page_w=page.rect.width, page_h=page.rect.height)
     except Exception:
         return []
 
@@ -172,9 +315,9 @@ def _ink_rects(page, zones=None):
     """Компактные «чернильные» векторные элементы — только внутри штампа.
 
     zones=None — без сужения (совместимость). Иначе чернила вырезаются
-    только в зоне блока подписи; zones=[] (штампа на странице нет) —
-    векторная графика не трогается вообще: на детальных листах синяя
-    CAD-графика (дуги, рисеры, раскрывы) не является подписью.
+    только в зоне блока подписи; zones=[] — векторную графику не трогаем
+    вообще: на детальных листах (в т.ч. формата A4) синяя CAD-графика
+    (дуги, отводы, штриховка) не является подписью.
     Крупные синие фигуры не трогаем в любом случае.
     """
     import pymupdf as fitz
@@ -244,34 +387,38 @@ class PDFProcessor:
             page = doc[pno]
             # зоны штампа считаем ДО удаления текста: слово «Подпись»
             # после apply_redactions исчезает, и цепочку якорей не собрать.
-            # Только на чертёжных листах (площадь ≥ A3): на A4-страницах
-            # (титульный/утверждающий блоки) правило глобальное, иначе
-            # подписи вне штампа останутся.
-            if _is_sheet_page(page.rect.width, page.rect.height):
-                zones = _signature_zones_fitz(page)
+            # Штамп ищем на ЛЮБОЙ странице: даже на A4-чертеже синяя
+            # чертёжная графика не является подписью и трогать её нельзя.
+            # Если штамп найден — чернила вырезаем только в нём; если нет и
+            # страница насыщена векторной графикой (детальный лист без
+            # распознанного штампа) — не трогаем вовсе; иначе (титул,
+            # утверждающий блок, спецификация-таблица) — глобально.
+            _zones = _signature_zones_fitz(page)
+            if _zones:
+                zones = _zones
             else:
-                zones = None
+                try:
+                    _heavy = len(page.get_drawings()) >= 250
+                except Exception:
+                    _heavy = False
+                zones = [] if _heavy else None
             # один TextPage на страницу (иначе каждая get_text/search_for
             # пересобирает страницу текста заново — основная невидимая работа)
             tp = page.get_textpage()
             text = page.get_text("text", textpage=tp)
             entities = self.engine.detect(text, enabled_types)
+            # слоты строк — для сужения прямоугольников сущностей
+            line_bands = _line_bands(page)
             page_pending = 0
             for ent in entities:
-                needle = re.sub(r"\s+", " ", ent.text).strip()
-                rects = page.search_for(needle, textpage=tp)
-                if not rects:
-                    for part in re.split(r"\n+", ent.text):
-                        part = re.sub(r"\s+", " ", part).strip()
-                        if len(part) >= 2:
-                            rects += page.search_for(part, textpage=tp)
-                if not rects:
-                    for word in needle.split():
-                        if len(word) >= 4:
-                            rects.extend(page.search_for(word, textpage=tp))
+                seg = text[ent.start:ent.end] if 0 <= ent.start < ent.end <= len(text) else ent.text
+                rects = _entity_rects(page, seg, tp)
+                n_before = 0
                 for r in rects:
-                    page.add_redact_annot(r, fill=(1, 1, 1))
-                page_pending += len(rects)
+                    for r2 in _shrink_to_line_bands(r, line_bands):
+                        page.add_redact_annot(r2, fill=(1, 1, 1))
+                        n_before += 1
+                page_pending += n_before
                 if rects:
                     total_entities.append(ent)
             # Проход 1: удаляем только текст сущностей, графику и изображения не трогаем.
@@ -445,16 +592,22 @@ class PDFProcessor:
                         pw, ph = dims[2], dims[3]
                     else:
                         pw, ph = w, h
-                    if _is_sheet_page(pw, ph):
-                        z = []
-                        info2 = page_info.get(pno2)
-                        if info2:
-                            try:
-                                z = anchor_zones(word_rects_from_items(info2[0]))
-                            except Exception:
-                                z = []
+                    z = []
+                    info2 = page_info.get(pno2)
+                    if info2:
+                        try:
+                            z = anchor_zones(word_rects_from_items(info2[0]), page_w=pw, page_h=ph)
+                        except Exception:
+                            z = []
+                    if z:
+                        # штамп найден — чернила только в нём (даже на A4)
                         keep = [r for r in ink_rects if strict_intersects_any_zone(r, z)]
+                    elif _is_sheet_page(pw, ph) or len(ink_rects) >= 40:
+                        # насыщенный чертёж без распознанного штампа —
+                        # не трогаем векторную графику вообще
+                        keep = []
                     else:
+                        # титул/утверждающий блок — глобальное правило
                         keep = list(ink_rects)
                     if keep:
                         # запас под толщину пера и сглаживание
@@ -497,19 +650,24 @@ class PDFProcessor:
                 # зоны штампа в RAW-координатах для «чернильного» прохода:
                 # на листе с зонами выкрашиваются только они; без штампа —
                 # графика не трогается; на A4 — глобально (None)
-                draw_zones = None
-                if graphics_on and _is_sheet_page(w, h):
-                    draw_zones = []
+                draw_zones = None if graphics_on else []
+                if graphics_on:
                     try:
-                        z_disp = anchor_zones(word_rects_from_items(items))
+                        z_disp = anchor_zones(word_rects_from_items(items), page_w=w, page_h=h)
                     except Exception:
                         z_disp = []
-                    for z in z_disp:
-                        try:
-                            zx, zy, zw, zh = rect_display_to_raw(z, raw_w, raw_h, rotation)
-                            draw_zones.append((zx + ox, zy + oy, zw, zh))
-                        except Exception:
-                            continue
+                    if z_disp:
+                        draw_zones = []
+                        for z in z_disp:
+                            try:
+                                zx, zy, zw, zh = rect_display_to_raw(z, raw_w, raw_h, rotation)
+                                draw_zones.append((zx + ox, zy + oy, zw, zh))
+                            except Exception:
+                                continue
+                    elif not _is_sheet_page(w, h) and len(page_ink.get(pno, [])) < 40:
+                        draw_zones = None  # титул/утверждение — глобально
+                    else:
+                        draw_zones = []  # насыщенный чертёж без штампа — не трогать
                 raw_rects = []
                 for (x, y, rw, rh) in rects:
                     rx, ry, rrw, rrh = rect_display_to_raw((x, y, rw, rh), raw_w, raw_h, rotation)
@@ -518,7 +676,11 @@ class PDFProcessor:
                 # потом закрываем остаток белым оверлеем
                 try:
                     from .pdf_scrub import scrub_text_outside_rects
-                    scrub_text_outside_rects(reader, writer.pages[pno], raw_rects,
+                    # на мелких/нестандартно-закодированных шрифтах (ЭП-штампы)
+                    # «узкая» полоса промахивается мимо базовой линии — удаляем
+                    # текст с запасом 3 pt; белую подложку держим как есть
+                    scrub_rects = [(x, y - 3.0, rw, rh + 6.0) for (x, y, rw, rh) in raw_rects]
+                    scrub_text_outside_rects(reader, writer.pages[pno], scrub_rects,
                                              entity_texts=[ent.text for ent in entities],
                                              raw_zones=draw_zones)
                 except Exception:

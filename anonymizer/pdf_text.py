@@ -315,8 +315,13 @@ def rects_for_span(items, start, end, pad=1.5):
     rects = []
     for cl in clusters:
         x0 = min(b[0] for b in cl) - pad
-        y0 = min(b[1] for b in cl) - pad
+        y0 = min(b[1] for b in cl)
         x1 = max(b[2] for b in cl) + pad
-        y1 = max(b[3] for b in cl) + pad
-        rects.append((x0, y0, x1 - x0, y1 - y0))
+        y1 = max(b[3] for b in cl)
+        h = y1 - y0
+        # Белое закрашивание не удаляет текст, а рисует поверх него:
+        # любой инсет оставляет видимыми края глифов. Берём объединение
+        # полных bbox глифов строки без сужения — риск задеть соседнюю
+        # строку минимален (union сам по себе плотный по краям чернил).
+        rects.append((x0, y0, x1 - x0, max(1.0, h)))
     return rects

@@ -315,7 +315,7 @@ class _Scrubber:
         # от корректности CTM/ширин шрифтов (у CAD-экспортов эти вычисления
         # расходятся с рендерером, и позиционная проверка промахивается)
         self.entity_texts = [_norm_text(t) for t in entity_texts if _norm_text(t)]
-        self.entity_texts = [t for t in self.entity_texts if len(t) >= 2]
+        self.entity_texts = [t for t in self.entity_texts if len(t) >= 4]
         self._stream_cmaps = {}
 
     def _cmaps_of(self, resources):

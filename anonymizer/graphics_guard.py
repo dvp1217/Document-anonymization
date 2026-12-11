@@ -77,7 +77,16 @@ def _merge(rects):
     return [tuple(b) for b in boxes]
 
 
-def anchor_zones(word_rects, pad=60.0):
+# Должностные слова блоков утверждения (директор/инженер/руководител…).
+# Курсивная подпись стоит справа от должности и может не пересекаться
+# с узким якорем штампа — для этих слов расширяем прямоугольник сильнее,
+# но только в нижней трети листа (примечания «инженерные сети» посередине
+# чертежа — не подпись, и CAD-графику там трогать нельзя).
+_TITLE_ANCHOR_RE = re.compile(r"(директор|инженер|руководител|уполномоченн)", re.IGNORECASE)
+_TITLE_PAD = 130.0
+
+
+def anchor_zones(word_rects, pad=60.0, page_w=None, page_h=None):
     """word_rects — список (x0, y0, x1, y1, word) в ОДНОЙ системе координат.
 
     Возвращает список зон подписи (кластеры якорей + паддинг). Пусто — якорей нет.
@@ -93,11 +102,18 @@ def anchor_zones(word_rects, pad=60.0):
                 continue
             if _ANCHOR_RE.search(str(word)):
                 hits.append((x0 - pad, y0 - pad, w + 2 * pad, h + 2 * pad))
+            elif page_h is not None and _TITLE_ANCHOR_RE.search(str(word)) and y0 > 0.62 * float(page_h):
+                hits.append((x0 - _TITLE_PAD, y0 - pad, w + 2 * _TITLE_PAD, h + 2 * pad))
         except Exception:
             continue
     if not hits:
         return []
-    return _merge(hits)
+    zones = _merge(hits)
+    # верхний левый угол листа: логотип издателя (у ГОСТ-штампа он всегда
+    # снизу справа — шапки листов не содержат чертёжной графики)
+    if page_w and page_h:
+        zones = _merge(zones + [(0.0, 0.0, 0.5 * float(page_w), 0.18 * float(page_h))])
+    return zones
 
 
 def intersects_any_zone(rect, zones):
