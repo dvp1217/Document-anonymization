@@ -16,6 +16,11 @@ from .ai_engine import LocalAIEngine
 from .pdf_overlay import build_overlay_pdf
 from .pdf_text import extract_pages_info, rects_for_span, extract_pages_images_info, rect_display_to_raw
 from .pdf_drawings import extract_ink_rects, INK_MAX_DIM, INK_MAX_AREA
+from .graphics_guard import (
+    anchor_zones,
+    strict_intersects_any_zone,
+    word_rects_from_items,
+)
 
 
 def _is_ink_color(col):
@@ -99,10 +104,40 @@ def _drawing_bounds(d):
 
 
 # Порог «маленького» изображения: доля от площади страницы. Логотипы,
-# печати, подписи (≤1% площади) удаляем; планы, карты, сканы (20%+)
+# печати, подписи (≤10% площади) удаляем; планы, карты, сканы (20%+)
 # сохраняем — на них лежат технические подписи и обозначения.
 # Пороги «чёрнил» (INK_MAX_DIM, INK_MAX_AREA) — в pdf_drawings.
 IMAGE_MAX_FRAC = 0.10
+
+
+def _signature_zones_fitz(page, pad=60.0):
+    """Зоны подписи на странице (pymupdf, display coords): кластеры якорей.
+
+    Вызывать ДО apply_redactions, иначе слово «Подпись» уже удалено.
+    """
+    try:
+        words = page.get_text("words") or []
+    except Exception:
+        return []
+    word_rects = [(w[0], w[1], w[2], w[3], w[4]) for w in words]
+    try:
+        return anchor_zones(word_rects, pad=pad)
+    except Exception:
+        return []
+
+
+def _is_sheet_page(w, h):
+    """Похоже ли на чертёжный лист (площадь ≥ ~A3).
+
+    Голубые чернильные штрихи вырезаем строго в зоне штампа только на
+    чертёжных листах. На офисных/титульных страницах (A4/A3-портрет)
+    действует глобальное правило v1.0.9 — иначе подписи вне штампа
+    (титульный лист, блок утверждения) остаются в файле.
+    """
+    try:
+        return abs(float(w) * float(h)) > 900_000
+    except Exception:
+        return False
 
 
 def _image_rects(page):
@@ -133,12 +168,14 @@ def _image_rects(page):
     return rects
 
 
-def _ink_rects(page):
-    """Компактные «чернильные» графические элементы — подписи, росчерки.
+def _ink_rects(page, zones=None):
+    """Компактные «чернильные» векторные элементы — только внутри штампа.
 
-    Крупные синие фигуры (трассы трубопроводов, размерные линии,
-    выноски на планах) не трогаем: раньше их удаляли как «подписи»
-    и на чертежах пропадала вся трасса.
+    zones=None — без сужения (совместимость). Иначе чернила вырезаются
+    только в зоне блока подписи; zones=[] (штампа на странице нет) —
+    векторная графика не трогается вообще: на детальных листах синяя
+    CAD-графика (дуги, рисеры, раскрывы) не является подписью.
+    Крупные синие фигуры не трогаем в любом случае.
     """
     import pymupdf as fitz
     rects = []
@@ -155,6 +192,10 @@ def _ink_rects(page):
                 if max(r.width, r.height) > INK_MAX_DIM:
                     continue
                 if r.width * r.height > INK_MAX_AREA:
+                    continue
+                if zones is not None and not strict_intersects_any_zone(
+                    (r.x0, r.y0, r.width, r.height), zones
+                ):
                     continue
                 rects.append(r)
     except Exception:
@@ -201,6 +242,15 @@ class PDFProcessor:
         graphics_on = not enabled_types or "graphics" in enabled_types
         for pno in range(pages):
             page = doc[pno]
+            # зоны штампа считаем ДО удаления текста: слово «Подпись»
+            # после apply_redactions исчезает, и цепочку якорей не собрать.
+            # Только на чертёжных листах (площадь ≥ A3): на A4-страницах
+            # (титульный/утверждающий блоки) правило глобальное, иначе
+            # подписи вне штампа останутся.
+            if _is_sheet_page(page.rect.width, page.rect.height):
+                zones = _signature_zones_fitz(page)
+            else:
+                zones = None
             # один TextPage на страницу (иначе каждая get_text/search_for
             # пересобирает страницу текста заново — основная невидимая работа)
             tp = page.get_textpage()
@@ -235,7 +285,7 @@ class PDFProcessor:
             # эмблемы/логотипы (небольшие изображения) и «чернильные» подписи
             if graphics_on:
                 imgs = _image_rects(page)
-                inks = _ink_rects(page)
+                inks = _ink_rects(page, zones=zones)
                 # Проход 2а: удаляем только небольшие изображения (логотипы,
                 # печати, картинки-подписи). Крупные (планы, карты, сканы)
                 # сохраняем целиком — на них технические подписи и обозначения.
@@ -251,6 +301,9 @@ class PDFProcessor:
                 # Проход 2б: удаляем только компактные «чернильные» подписи.
                 # images=NONE — пересекающиеся крупные изображения не трогаем
                 # (синяя подпись поверх плана не удаляет план).
+                # zones сужают вырезание векторных чернил до штампа (только
+                # чертёжные листы); на A4-страницах zones=None — глобально,
+                # на листе без штампа zones=[] — векторную графику не трогаем.
                 if inks:
                     for r in inks:
                         page.add_redact_annot(r, fill=(1, 1, 1))
@@ -260,6 +313,13 @@ class PDFProcessor:
                         graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
                         text=fitz.PDF_REDACT_TEXT_REMOVE,
                     )
+                    # гарантированный белый слой поверх: redaction не трогает
+                    # содержимое Form XObject, а подпись может лежать внутри
+                    for r in inks:
+                        try:
+                            page.draw_rect(r, color=None, fill=(1, 1, 1), overlay=True)
+                        except Exception:
+                            pass
             if progress_callback:
                 progress_callback(pno + 1, pages)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
@@ -373,10 +433,33 @@ class PDFProcessor:
                 page_images = {}
             try:
                 for pno2, ink_rects in extract_ink_rects(input_path):
-                    if ink_rects:
+                    if not ink_rects:
+                        continue
+                    # зоны штампа — только на чертёжных листах (площадь ≥ A3);
+                    # на A4/титульных станицах правило глобальное (v1.0.9),
+                    # иначе подписи вне штампа останутся в файле.
+                    # размеры — ИМЕННО ЭТОЙ страницы, а не последней в цикле
+                    # page_info хранит 4-тупл (items, text, w, h)
+                    dims = page_info.get(pno2)
+                    if dims:
+                        pw, ph = dims[2], dims[3]
+                    else:
+                        pw, ph = w, h
+                    if _is_sheet_page(pw, ph):
+                        z = []
+                        info2 = page_info.get(pno2)
+                        if info2:
+                            try:
+                                z = anchor_zones(word_rects_from_items(info2[0]))
+                            except Exception:
+                                z = []
+                        keep = [r for r in ink_rects if strict_intersects_any_zone(r, z)]
+                    else:
+                        keep = list(ink_rects)
+                    if keep:
                         # запас под толщину пера и сглаживание
                         page_ink[pno2] = [(x - 2.5, y - 2.5, w + 5, h + 5)
-                                          for (x, y, w, h) in ink_rects]
+                                          for (x, y, w, h) in keep]
             except Exception:
                 page_ink = {}
 
@@ -411,6 +494,22 @@ class PDFProcessor:
                 ox, oy = float(mb.left), float(mb.bottom)
                 raw_w, raw_h = float(mb.right) - ox, float(mb.top) - oy
                 rotation = int(page.get("/Rotate", 0) or 0) % 360
+                # зоны штампа в RAW-координатах для «чернильного» прохода:
+                # на листе с зонами выкрашиваются только они; без штампа —
+                # графика не трогается; на A4 — глобально (None)
+                draw_zones = None
+                if graphics_on and _is_sheet_page(w, h):
+                    draw_zones = []
+                    try:
+                        z_disp = anchor_zones(word_rects_from_items(items))
+                    except Exception:
+                        z_disp = []
+                    for z in z_disp:
+                        try:
+                            zx, zy, zw, zh = rect_display_to_raw(z, raw_w, raw_h, rotation)
+                            draw_zones.append((zx + ox, zy + oy, zw, zh))
+                        except Exception:
+                            continue
                 raw_rects = []
                 for (x, y, rw, rh) in rects:
                     rx, ry, rrw, rrh = rect_display_to_raw((x, y, rw, rh), raw_w, raw_h, rotation)
@@ -419,7 +518,9 @@ class PDFProcessor:
                 # потом закрываем остаток белым оверлеем
                 try:
                     from .pdf_scrub import scrub_text_outside_rects
-                    scrub_text_outside_rects(reader, writer.pages[pno], raw_rects)
+                    scrub_text_outside_rects(reader, writer.pages[pno], raw_rects,
+                                             entity_texts=[ent.text for ent in entities],
+                                             raw_zones=draw_zones)
                 except Exception:
                     pass
                 overlay_bytes = build_overlay_pdf(raw_rects, raw_w, raw_h)

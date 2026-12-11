@@ -1,0 +1,146 @@
+# -*- coding: utf-8 -*-
+"""Общий предохранитель от «вырезания чертежа целиком» при графической очистке.
+
+Эвристика «синие чернила = подпись/эмблема» на строительных чертежах и схемах
+даёт ложные срабатывания: основной контур трубопровода/схема — это тоже
+«синие чернила», часто единым векторным контуром через весь лист.
+Подпись или эмблема физически не может занимать бо́льшую часть листа, поэтому
+графические элементы, крупнее MAX_GRAPHICS_PAGE_FRACTION площади страницы,
+считаются основным содержимым документа и НЕ закрашиваются.
+"""
+
+MAX_GRAPHICS_PAGE_FRACTION = 0.08
+
+
+def page_area(page_w, page_h):
+    try:
+        w, h = float(page_w), float(page_h)
+    except Exception:
+        return 1.0
+    return max(w, 1.0) * max(h, 1.0)
+
+
+def fits_page(rect, page_w, page_h, frac=MAX_GRAPHICS_PAGE_FRACTION):
+    """True, если rect достаточно мал, чтобы быть подписью/эмблемой.
+
+    rect — (x, y, w, h). Учитывается только площадь относительно листа.
+    """
+    try:
+        _, _, w, h = rect
+        return (float(w) * float(h)) <= frac * page_area(page_w, page_h)
+    except Exception:
+        return False
+
+
+import re
+
+# «Якоря» блока подписи: строки углового штампа/графы утверждения
+# (Разраб., Проверил, Н.контр., ГИП, Утверждаю, Согласовано, Подп. и дата,
+# Инв. № подл., Взам. инв. №). Внешний регистр/пробелы не критичны.
+_ANCHOR_RE = re.compile(
+    r"(разраб|провер|контр|гип|утвержд|согласован|подп|взам|инв)",
+    re.IGNORECASE,
+)
+
+
+def _intersects(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return not (ax + aw < bx or bx + bw < ax or ay + ah < by or by + bh < ay)
+
+
+def _merge(rects):
+    """Слить пересекающиеся прямоугольники (кластеры якорей)."""
+    boxes = [list(r) for r in rects]
+    merged = True
+    while merged:
+        merged = False
+        out = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            cur = boxes[i]
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                if _intersects(tuple(cur), tuple(boxes[j])):
+                    x0 = min(cur[0], boxes[j][0]); y0 = min(cur[1], boxes[j][1])
+                    x1 = max(cur[0] + cur[2], boxes[j][0] + boxes[j][2])
+                    y1 = max(cur[1] + cur[3], boxes[j][1] + boxes[j][3])
+                    cur = [x0, y0, x1 - x0, y1 - y0]
+                    used[j] = True
+                    merged = True
+            used[i] = True
+            out.append(cur)
+        boxes = out
+    return [tuple(b) for b in boxes]
+
+
+def anchor_zones(word_rects, pad=60.0):
+    """word_rects — список (x0, y0, x1, y1, word) в ОДНОЙ системе координат.
+
+    Возвращает список зон подписи (кластеры якорей + паддинг). Пусто — якорей нет.
+    """
+    hits = []
+    for x0, y0, x1, y1, word in word_rects:
+        try:
+            w = float(x1) - float(x0)
+            h = float(y1) - float(y0)
+            # водяные знаки/повёрнутые надписи схлопываются в «слово» на пол-страницы;
+            # якоря — всегда мелкие слова (строки штампа)
+            if w > 150.0 or h > 150.0:
+                continue
+            if _ANCHOR_RE.search(str(word)):
+                hits.append((x0 - pad, y0 - pad, w + 2 * pad, h + 2 * pad))
+        except Exception:
+            continue
+    if not hits:
+        return []
+    return _merge(hits)
+
+
+def intersects_any_zone(rect, zones):
+    if not zones:
+        return True  # якорей нет — не сужаем (офисные документы без штампа)
+    return any(_intersects(rect, z) for z in zones)
+
+
+def word_rects_from_items(items):
+    """items ({t, bbox, line}) из pdf_text -> список (x0, y0, x1, y1, word)."""
+    words = []
+    cur = []
+
+    def flush():
+        nonlocal cur
+        if cur:
+            xs0 = min(b[0] for _, b in cur); ys0 = min(b[1] for _, b in cur)
+            xs1 = max(b[2] for _, b in cur); ys1 = max(b[3] for _, b in cur)
+            words.append((xs0, ys0, xs1, ys1, "".join(t for t, _ in cur)))
+            cur = []
+
+    for it in items:
+        try:
+            t = it.get("t", "")
+            b = it.get("bbox")
+        except Exception:
+            continue
+        if not t or t.strip() == "" or b is None:
+            flush()
+            continue
+        cur.append((t, b))
+    flush()
+    return words
+
+
+def strict_intersects_any_zone(rect, zones):
+    """Строгое сужение до зон штампа: пустые зоны — ничего не сохраняем.
+
+    В отличие от intersects_any_zone (где пустые зоны = не сужаем),
+    используется для графики «чернильных» подписей: вырезание векторных
+    контуров разрешено ТОЛЬКО внутри штампа. Вне штампа CAD-графика —
+    не подпись, и её трогать нельзя даже если зоны не найдены.
+    """
+    if not zones:
+        return False
+    return any(_intersects(rect, z) for z in zones)

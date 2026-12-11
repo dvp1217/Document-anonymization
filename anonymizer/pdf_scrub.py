@@ -73,6 +73,14 @@ def _seg_inter(p1, p2, p3, p4):
     return False
 
 
+def _decode_text(raw, mode, cmap):
+    if mode == "cid2":
+        units = [int.from_bytes(raw[i:i + 2], "big") for i in range(0, len(raw) - 1, 2)]
+    else:
+        units = list(raw)
+    return "".join(cmap.get(u, "") for u in units)
+
+
 def _seg_hits_rect(p0, p1, rect):
     x, y, w, h = rect
     rx0, ry0, rx1, ry1 = x, y, x + w, y + h
@@ -226,6 +234,54 @@ def _num(operands, k):
         return None
 
 
+def _first_num(operands):
+    """Число из операнда, допускает массив из одного числа (Tz [69.92])."""
+    if not operands:
+        return None
+    o = operands[0]
+    try:
+        return float(o)
+    except Exception:
+        try:
+            return float(o[0])
+        except Exception:
+            return None
+
+
+def _to_unicode_map(font_obj):
+    """Обратное отображение CID -> Unicode из ToUnicode CMap шрифта."""
+    try:
+        tu = font_obj.get("/ToUnicode")
+        if tu is None:
+            return {}
+        data = tu.get_object().get_data().decode("latin-1", "ignore")
+    except Exception:
+        return {}
+    import re as _re
+    m = {}
+    for bm in _re.finditer(r"beginbfchar(.*?)endbfchar", data, _re.S):
+        for c in _re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", bm.group(1)):
+            try:
+                m[int(c.group(1), 16)] = chr(int(c.group(2), 16))
+            except Exception:
+                pass
+    for bm in _re.finditer(r"beginbfrange(.*?)endbfrange", data, _re.S):
+        for c in _re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", bm.group(1)):
+            try:
+                a, b, base = int(c.group(1), 16), int(c.group(2), 16), int(c.group(3), 16)
+                for k in range(a, min(b, a + 0xFFFF) + 1):
+                    m[k] = chr(base + k - a)
+            except Exception:
+                pass
+    return m
+
+
+def _norm_text(s):
+    """Нормализация для контентного сравнения: без пробелов, в нижнем регистре."""
+    import re as _re
+    return _re.sub(r"\s+", "", s or "").casefold()
+
+
 class _FlowState:
     """Состояние графики и текста одного логического потока содержимого."""
 
@@ -239,6 +295,7 @@ class _FlowState:
         self.tz = 100.0
         self.tl = 0.0
         self.font_mode = ("byte", {}, 1000.0)
+        self.cmap = {}
         self.size = 0.0
         self.fill_color = None
         self.stroke_color = None
@@ -246,10 +303,78 @@ class _FlowState:
 
 
 class _Scrubber:
-    def __init__(self, reader, raw_rects):
+    def __init__(self, reader, raw_rects, entity_texts=(), raw_zones=None):
         self.reader = reader
         self.raw_rects = raw_rects
         self.blanked = 0
+        # зоны штампа в RAW-координатах (y-up): на чертёжных листах «чернила»
+        # выкрашиваем только внутри них. None — нет ограничения (A4: глобально),
+        # [] — штампа не найдено: «чернила» вообще не выкрашиваем.
+        self.raw_zones = raw_zones
+        # контентный ключ: нормализованные строки сущностей — не зависят
+        # от корректности CTM/ширин шрифтов (у CAD-экспортов эти вычисления
+        # расходятся с рендерером, и позиционная проверка промахивается)
+        self.entity_texts = [_norm_text(t) for t in entity_texts if _norm_text(t)]
+        self.entity_texts = [t for t in self.entity_texts if len(t) >= 2]
+        self._stream_cmaps = {}
+
+    def _cmaps_of(self, resources):
+        cmaps = {}
+        try:
+            fdict = resources.get("/Font") if resources is not None else None
+            if fdict is not None:
+                for name, ref in fdict.get_object().items():
+                    try:
+                        cmaps[str(name)] = _to_unicode_map(ref.get_object())
+                    except Exception:
+                        continue
+        except Exception:
+            cmaps = {}
+        return cmaps
+
+    def _content_hit(self, operands, op, state):
+        cmap = getattr(state, "cmap", None)
+        if not cmap or not self.entity_texts:
+            return False
+        mode = state.font_mode[0]
+        strings = []
+        if op == "TJ":
+            arr = operands[0] if operands else []
+            for it in arr:
+                if isinstance(it, (ByteStringObject, TextStringObject)):
+                    strings.append(_raw_bytes(it))
+        else:
+            for o in operands:
+                if isinstance(o, (ByteStringObject, TextStringObject)):
+                    strings.append(_raw_bytes(o))
+        if not strings:
+            return False
+        text = _norm_text("".join(_decode_text(s, mode, cmap) for s in strings))
+        if not text:
+            return False
+        return any(ent in text for ent in self.entity_texts)
+
+    def _in_zones(self, p0, p1):
+        """Внутри ли зон штампа отрезок/зона (RAW, y-up)."""
+        if self.raw_zones is None:
+            return True
+        if not self.raw_zones:
+            return False
+        return any(_seg_hits_rect(p0, p1, z) for z in self.raw_zones)
+
+    def _bounds_in_zones(self, bounds):
+        if self.raw_zones is None:
+            return True
+        if not self.raw_zones:
+            return False
+        bx0, by0, bw, bh = bounds
+        bx1, by1 = bx0 + bw, by0 + bh
+
+        def _ov(z):
+            zx, zy, zw, zh = z
+            return not (bx1 < zx or zx + zw < bx0 or by1 < zy or zy + zh < by0)
+
+        return any(_ov(z) for z in self.raw_zones)
 
     def _hit(self, p0, p1):
         for r in self.raw_rects:
@@ -303,6 +428,7 @@ class _Scrubber:
             return
         ops = list(cs.operations)
         fonts = self._fonts_of(resources)
+        self._stream_cmaps = self._cmaps_of(resources)
 
         new_ops = []
         path_pts = []  # точки текущего пути (для оценки размера «чернил»)
@@ -328,6 +454,7 @@ class _Scrubber:
             if op == "Tf":
                 try:
                     state.font_mode = fonts.get(str(operands[0]), ("byte", {}, 1000.0))
+                    state.cmap = self._stream_cmaps.get(str(operands[0]), {})
                     state.size = float(operands[1])
                 except Exception:
                     pass
@@ -361,7 +488,7 @@ class _Scrubber:
                     state.tw = v
                 new_ops.append((operands, operator)); continue
             if op == "Tz":
-                v = _num(operands, 0)
+                v = _first_num(operands)
                 if v is not None:
                     state.tz = v
                 new_ops.append((operands, operator)); continue
@@ -410,8 +537,11 @@ class _Scrubber:
                             (stroke_paints and _is_ink(state.stroke_color)) or
                             (state.tr_mode == 0 and _is_ink(state.fill_color)))
                 # короткий синий текст — подпись; длинный — техническая
-                # подпись на чертеже, её не трогаем
-                if self._hit(p0, p1) or (ink_text and w_adv <= INK_TEXT_MAX_ADV):
+                # подпись на чертеже, её не трогаем. На листе с зонами —
+                # только внутри них; без зон (A4) — как раньше, глобально
+                if (self._hit(p0, p1) or (ink_text and w_adv <= INK_TEXT_MAX_ADV
+                                          and self._in_zones(p0, p1))
+                        or self._content_hit(operands, op, state)):
                     self.blanked += 1
                     new_ops.append(([ByteStringObject(b"")], b"Tj"))
                 else:
@@ -430,8 +560,12 @@ class _Scrubber:
                     xs = [p[0] for p in path_pts]
                     ys = [p[1] for p in path_pts]
                     # только компактный штрих (подпись): трассы, размерные
-                    # линии и выноски крупнее — это содержимое чертежа
-                    if is_compact_ink(max(xs) - min(xs), max(ys) - min(ys)):
+                    # линии и выноски крупнее — это содержимое чертежа;
+                    # и только внутри зон штампа, если они заданы
+                    if (is_compact_ink(max(xs) - min(xs), max(ys) - min(ys))
+                            and self._bounds_in_zones((min(xs), min(ys),
+                                                       max(xs) - min(xs),
+                                                       max(ys) - min(ys)))):
                         self.blanked += 1
                         new_ops.append(([], b"n"))
                         path_pts = []
@@ -483,7 +617,11 @@ class _Scrubber:
                     else:
                         m = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                     sub_state = _FlowState(_mul(state.ictm, m))
-                    self.process_stream(sub_state, xobj, sub_res, depth + 1)
+                    saved_cmaps = self._stream_cmaps
+                    try:
+                        self.process_stream(sub_state, xobj, sub_res, depth + 1)
+                    finally:
+                        self._stream_cmaps = saved_cmaps
                 new_ops.append((operands, operator)); continue
 
             new_ops.append((operands, operator))
@@ -495,16 +633,20 @@ class _Scrubber:
             pass
 
 
-def scrub_text_outside_rects(reader, page, raw_rects):
-    """Удаляет текстовые операции страницы, попадающие в raw_rects.
+def scrub_text_outside_rects(reader, page, raw_rects, entity_texts=None, raw_zones=None):
+    """Удаляет текстовые операции страницы, попадающие в raw_rects или несущие сущности.
 
     raw_rects — зоны редактирования в пользовательском пространстве страницы
-    (абсолютные координаты, y вверх). Потоки модифицируются на месте.
-    Возвращает число выброшенных текстовых операций.
+    (абсолютные координаты, y вверх). entity_texts — нормализованные строки
+    обнаруженных сущностей: их glyph-операции выбрасываются и без попадания
+    в прямоугольники (позиционная проверка страдает от CAD-СТ-стека).
+    raw_zones — зоны штампа в тех же координатах: «чернила» выкрашиваются
+    только внутри (None — глобально, [] — не выкрашивать вовсе).
+    Потоки модифицируются на месте. Возвращает число выброшенных операций.
     Вызывать ДО наложения белого оверлея; при любой ошибке страница
     остаётся с исходным текстом (оверлей всё равно закроет визуально).
     """
-    if not raw_rects:
+    if not raw_rects and not entity_texts and raw_zones is None:
         return 0
     try:
         contents = page.get("/Contents")
@@ -514,7 +656,7 @@ def scrub_text_outside_rects(reader, page, raw_rects):
         return 0
     resources = page.get("/Resources")
     resources = resources.get_object() if resources is not None else None
-    scrubber = _Scrubber(reader, raw_rects)
+    scrubber = _Scrubber(reader, raw_rects, entity_texts or (), raw_zones=raw_zones)
     try:
         if isinstance(contents, ArrayObject):
             refs = list(contents)

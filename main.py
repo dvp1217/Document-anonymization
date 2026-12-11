@@ -36,7 +36,7 @@ from anonymizer.ai_engine import LocalAIEngine
 import updater
 
 APP_NAME = "Document Anonymizer"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 TYPE_LABELS = {
     "fio": "ФИО (имена, фамилии)",

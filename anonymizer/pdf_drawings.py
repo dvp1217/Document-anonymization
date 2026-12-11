@@ -141,6 +141,7 @@ def extract_ink_rects(input_path):
 
     from .pdf_text import point_raw_to_display
     from .pdf_scrub import _mul
+    from .graphics_guard import fits_page
 
     for pno, page in enumerate(reader.pages):
         rects = []
@@ -148,6 +149,7 @@ def extract_ink_rects(input_path):
             rotation = int(page.get("/Rotate", 0) or 0) % 360
             mb = page.mediabox
             raw_w, raw_h = float(mb.right) - float(mb.left), float(mb.top) - float(mb.bottom)
+            disp_w, disp_h = (raw_h, raw_w) if rotation in (90, 270) else (raw_w, raw_h)
             mb_ox, mb_oy = float(mb.left), float(mb.bottom)
             contents = page.get_contents()
             if contents is None:
@@ -249,7 +251,9 @@ def extract_ink_rects(input_path):
                                     for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
                         xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
                         dx0, dy0 = min(xs2), min(ys2)
-                        rects.append((dx0, dy0, max(xs2) - dx0, max(ys2) - dy0))
+                        rect = (dx0, dy0, max(xs2) - dx0, max(ys2) - dy0)
+                        if fits_page(rect, disp_w, disp_h):
+                            rects.append(rect)
                 continue
             if op in ("S", "s", "f", "F", "f*", "b", "B", "b*", "B*"):
                 if _is_ink(cur_color):
@@ -264,7 +268,9 @@ def extract_ink_rects(input_path):
                                         for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
                             xs2 = [p[0] for p in corners2]; ys2 = [p[1] for p in corners2]
                             dx0, dy0 = min(xs2), min(ys2)
-                            rects.append((dx0, dy0, max(xs2) - dx0, max(ys2) - dy0))
+                            rect = (dx0, dy0, max(xs2) - dx0, max(ys2) - dy0)
+                            if fits_page(rect, disp_w, disp_h):
+                                rects.append(rect)
                 segments = []
                 continue
             if op == "n":
