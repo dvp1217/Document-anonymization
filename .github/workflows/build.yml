@@ -1,0 +1,247 @@
+name: Build v1.1.1 (EXE + APK)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Exclude workspace from Defender scan
+        shell: powershell
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, "C:\hostedtoolcache\windows\Python")
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; Write-Host "excluded: $p" } catch { Write-Host "no Defender or no perms: $_" }
+          }
+      - name: Install deps
+        shell: bash
+        run: |
+          set +e
+          pip install --retries 3 --timeout 30 -r requirements-ci.txt > install.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            tail -n 12 install.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::PIP: $line"; done
+            exit $code
+          fi
+          pip install --retries 3 --timeout 30 pyinstaller==6.22.3 >> install.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            tail -n 12 install.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::PIP-PYINSTALLER: $line"; done
+            exit $code
+          fi
+          python --version
+          which python
+          python -c "import kivy; print('kivy ok')" || echo "::error::IMPORT-FAIL kivy"
+          python -c "import pymupdf; print('pymupdf ok')" || echo "::error::IMPORT-FAIL pymupdf"
+          python -c "import kivy_deps.sdl2; print('dep_bins=' + repr(kivy_deps.sdl2.dep_bins))" || echo "::error::IMPORT-FAIL kivy_deps.sdl2"
+      - name: Build EXE
+        shell: bash
+        run: |
+          set +e
+          export KIVY_NO_CONSOLELOG=1
+          export KIVY_LOG_LEVEL=critical
+          export KIVY_DOC=1
+          export SDL_VIDEODRIVER=dummy
+          export SDL_AUDIODRIVER=dummy
+          date -u
+          timeout 25m pyinstaller --noconfirm --onefile --windowed --noupx --additional-hooks-dir hooks --name DocumentAnonymizer main.py > build.log 2>&1 &
+          PID=$!
+          HB=0
+          while kill -0 $PID 2>/dev/null; do
+            sleep 10
+            HB=$((HB+1))
+            [ $((HB % 6)) -eq 0 ] && echo "::error::HB $(date -u +%H:%M:%S) build.log=$(wc -c < build.log 2>/dev/null || echo NA)B"
+            [ $((HB % 6)) -eq 0 ] && tail -n 1 build.log | sed 's/%/%25/g; s/\r/ /g' | cut -c1-140 | sed 's/^/::error::LAST: /'
+          done
+          wait $PID
+          code=$?
+          date -u
+          echo "exit_code=$code"
+          wc -l build.log
+          echo "::error::NBINS: $(grep -ci 'Adding binary' build.log)"
+          echo "::error::ANALYSIS: $(grep -nE 'Running Analysis|Building PYZ|Building EXE|Appending PKG|Build complete' build.log | tail -6 | tr '\n' '|')"
+          echo "::error::PATHSET: $(sed -n '/Module search paths/,+14p' build.log | tr -d '\r' | tr '\n' '|' | cut -c1-900)"
+          tail -n 12 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+          exit $code
+      - name: Verify EXE
+        shell: bash
+        run: |
+          set -e
+          ls -la dist/
+          SIZE=$(stat -c%s dist/DocumentAnonymizer.exe)
+          echo "exe_bytes=$SIZE"
+          if [ "$SIZE" -lt 20971520 ]; then
+            echo "::error::EXE too small ($SIZE bytes) - Kivy/PyMuPDF binaries probably not bundled"
+            exit 1
+          fi
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+      - name: Upload EXE
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocumentAnonymizer-exe
+          path: dist/DocumentAnonymizer.exe
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip openjdk-17-jdk autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libncursesw5-dev cmake libffi-dev libssl-dev
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+      - name: Install buildozer
+        run: pip install buildozer==1.6.0 cython==0.29.36 cmake==3.28.4
+      - name: Pre-seed Android SDK
+        run: |
+          set -e
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK/tools"
+          curl -fSL --retry 3 -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          rm -rf /tmp/cmdtools && mkdir -p /tmp/cmdtools
+          unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools
+          cp -a /tmp/cmdtools/cmdline-tools/. "$SDK/tools/"
+          yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" --licenses || true
+          "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "build-tools;35.0.0" "platforms;android-34"
+          ANT_DIR="$HOME/.buildozer/android/platform/apache-ant-1.9.4"
+          mkdir -p "$ANT_DIR"
+          (curl -fSL --retry 3 -o /tmp/ant.tar.gz https://archive.apache.org/dist/ant/binaries/apache-ant-1.9.4-bin.tar.gz \
+            || curl -fSL --retry 3 -o /tmp/ant.tar.gz https://dlcdn.apache.org/ant/binaries/apache-ant-1.10.15-bin.tar.gz)
+          tar -xzf /tmp/ant.tar.gz -C "$ANT_DIR" --strip-components=1
+          ls "$SDK" "$ANT_DIR"
+      - name: Build APK
+        shell: bash
+        run: |
+          set +e
+          buildozer android debug > build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            grep -iE "error|failed|exception|traceback|denied" build.log | grep -v "Werror=" | tail -n 15 | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 10 build.log | sed 's/%/%25/g; s/\r/ /g' | while IFS= read -r line; do echo "::error::TAIL: $line"; done
+            exit $code
+          fi
+          ls -la bin/
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocumentAnonymizer-apk
+          path: bin/*.apk
+
+  release:
+    name: Publish GitHub Release v1.1.1
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List artifacts
+        run: ls -R artifacts
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Document Anonymizer ${{ github.ref_name }}
+          body: |
+            ## Document Anonymizer ${{ github.ref_name }}
+
+            Локальное обезличивание PDF: подписи, ФИО, организации и их реквизиты, города, улицы, денежные суммы закрашиваются белым (пустые места).
+
+            ### Файлы
+            - **DocumentAnonymizer.exe** — Windows (двойной клик, без установки)
+            - **documentanonymizer-*-debug.apk** — Android (установить на телефон)
+
+            ### Возможности
+            - Открыть PDF → обезличить → сохранить на устройство → поделиться
+            - Работает локально, локальный ИИ, интернет не нужен
+
+            ### Что нового в v1.1.1
+            - **Реквизиты с проверкой контрольной суммы:** ИНН физлица (12 цифр) без слова-метки, СНИЛС, банковские карты (алгоритм Луна). Случайные длинные числа в чертежах и спецификациях не принимаются за реквизиты.
+            - **Новые типы данных:** государственные номера автомобилей, дата рождения (только с пометкой «дата рождения», «д.р.», «г.р.» — обычные даты не удаляются).
+            - **Скрытые данные PDF:** очищаются метаданные (автор, программа), XMP, вложения, закладки и комментарии — раньше ФИО могли остаться в служебных полях файла.
+            - **Работающий ONNX NER:** при наличии модели в `models/ner/` она реально участвует в поиске ФИО, организаций и мест; без неё ничего настраивать не нужно.
+            - Автотесты для проверок реквизитов и новых детекторов.
+
+            ### Что нового в v1.1
+            - **Новая галочка «Денежные суммы»** — суммы цифрами и прописью (с валютой и копейками) удаляются наравне с остальными типами; по умолчанию включена; работает во всех движках (PyMuPDF / pdfminer+pypdf / растеризация). Одиночные группы цифр вроде размерных «15 000» на чертежах деньгами не считаются.
+            - **Обычный текст больше не вырезается.** Многословные кандидаты в ФИО проверяются на признаки имени: заголовки вида «Ответственность Сторон» ФИО больше не считаются. Прилагательные-топонимы в любом падеже распознаются как названия городов/улиц.
+            - **Организации вырезаются точнее:** «филиал» вместе с названием удаляется в один приём; прилагательные-топонимы распознаются как часть названия организации/улицы.
+            - **Реквизиты:** пары «ИНН/КПП из 10/12 и 9 цифр» маскируются полностью; локальные телефоны в скобках (без кода страны) тоже.
+            - **Многострочные сущности на сложных листах больше не «уезжают»:** прямоугольники привязываются к соседним строкам; кандидаты, склеенные из несвязанных строк (например, фамилия из штампа + слово «Ведомость» из таблицы), отбрасываются — таблицы и графы основной надписи сохраняются. Вращённый текст-водяной знак больше не рвёт страницу полосами на всю высоту листа.
+            - Проверено на реальном договоре и на чертёжном комплекте А3/А4: личные данные и реквизиты удалены во всех бэкендах; обычный текст, таблицы и графика вне штампа сохранены.
+
+            ### Что нового в v1.0.10
+            - **На чертёжных листах «графическая» опция больше не выкрашивает CAD-графику вне штампа.** Векторные «чернила» (синие/фиолетовые подписи и эмблемы) выкрашиваются только внутри зон основной надписи (листы площадью ≥ A3); на титульных и A4-страницах — глобальное правило v1.0.9. Трассы, размерные линии и технические обозначения вне штампа сохраняются.
+            - **Названия филиалов без правовой формы** (отдельная строка вида «…ские тепловые сети») распознаются как организация и удаляются в обоих бэкендах.
+            - **Детектор:** фамилия рядом с должностью «Нач .отд . / начальник отдела» маскируется (как «Проверил», «Н.контр.»).
+            - **Windows/Linux:** поверх чернильных контуров дополнительно рисуется непрозрачный белый слой — подпись не может просвечивать через вложенные формы и изображения.
+            - **Android (fallback):** исправлено молчаливое отключение векторного «чернильного» прохода (ошибка распаковки размеров страницы глушилась широким `except`); текст сущностей по-прежнему удаляется из потоков содержимого.
+            - Графические элементы крупнее ~8% площади страницы считаются основным содержимым и не закрашиваются.
+            - Проверено на реальном чертёжном комплекте: все личные данные и реквизиты удалены в обоих бэкендах, технические надписи, таблицы и графы основных надписей сохранены.
+
+            ### Что нового в v1.0.9
+            - **Лишнего вырезается заметно меньше.** Детектор больше не принимает за ФИО и адреса технические обозначения: косые черты в шифрах (`ТК 20-7/12`, `д/с №373`), сокращения и подписи штампа (`Изм`, `Лист`, `Подпись`, `Дата`, `Нач.`, `Проверил`), обозначения труб (`ППУ`, `ПЭ`, `Ду`), цитаты из ГОСТ/СП/ТР ТС, заголовки таблиц и графы («Обозначение», «Сборный», «Рабочий»).
+            - **Фамилии в штампе удаляются надёжнее, а не «за компанию»** — одиночное слово после вырезанной должности (`Иванов`, `Петров`) по-прежнему маскируется, но обычные слова из текста (`Нет`, `Управление`) остаются.
+            - **Карты, планы и крупные схемы сохраняются.** Закрашиваются только небольшие изображения (эмблемы, логотипы, сканы подписей) и компактные «чернильные» пометки; крупные планы трассы и разрезы не закрываются, их подписи и размеры остаются читаемыми.
+            - **Android (fallback-бэкенд): фамилии из штампа** теперь распознаются и в раскладке pdfminer — раньше на телефоне часть фамилий оставалась в файле.
+            - Проверено на реальном 28-страничном чертёжном комплекте: все личные данные и реквизиты удалены в обоих бэкендах, при этом сохранены технические надписи, таблицы и графы основных надписей.
+
+            ### Что нового в v1.0.8
+            - **Android: исправлена причина «Invalid column display_name»** — колонка MediaStore называется `_display_name`; сохранение PDF в Downloads и копирование APK обновления снова работают.
+            - **Обновление (обе платформы): исправлено «SSL: CERTIFICATE_VERIFY_FAILED»** — проверка обновлений и скачивание релиза используют `certifi` (переносимый бандл корневых CA) с откатом на системный магазин сертификатов. Если сеть перехватывает https, об этом скажет понятное сообщение (проверку TLS мы не отключаем — обновление скачивает исполняемый файл).
+            - Если запись в Downloads не удалась, приложение больше не пытается копировать файл на себя; причина ошибки по-прежнему видна в строке статуса.
+
+            ### Что нового в v1.0.7
+            - **Android: исправлено сохранение и «Поделиться»** — content:// URI теперь корректно доходит до системы (раньше java-объект, возвращённый pyjnius вместо строки, ломал проверки и разрешение перегрузки `Uri.parse`, и документ нельзя было ни сохранить в Downloads, ни отправить). Запись идёт через MediaStore (API 29+), на более старых версиях — через таблицу Files. Если запись в Downloads не удалась, причина ошибки теперь видна в строке статуса, а файл копируется во внутреннюю папку приложения.
+            - **Android: «Поделиться» работает и без предварительного сохранения** — приложение само сохраняет копию и открывает системный диалог; для файлового fallback используется `Uri.fromFile` (безопасно для Android 7+).
+            - **Android: установка обновления** — APK снова сохраняется в Downloads и открывается системный установщик; при любой ошибке причина показывается в сообщении (раньше — немое «не удалось»).
+            - **Windows: кнопка «Проверить обновления» всегда даёт обратную связь** — видно «Проверяю обновления…» и результат: «У вас актуальная версия», «Доступно обновление: tag» или причина ошибки. «Залипшая» проверка автоматически сбрасывается через 45 секунд, повторное нажатие во время проверки больше не игнорируется молча.
+            - **Быстрее обезличивание:** один TextPage на страницу вместо пересоздания на каждый поиск, пропуск пустых проходов удаления, предкомпиляция словарей — тяжёлая разметка обрабатывается заметно быстрее (на 24-страничном тестовом комплекте до ~30%); состав удалённых сущностей не изменился.
+            - Причина любой ошибки сохранения/обновления/«Поделиться» теперь показывается пользователю, а не проглатывается.
+
+            ### Что нового в v1.0.6
+            - **Android: текст сущностей удаляется из файла**, а не только прячется под белой заливкой — исправлены текстовая матрица PDF (`Td`/`TD` отсчитываются от начала строки) и исходные байты строк (восьмеричные escape-последовательности кириллицы). Проверено на реальном чертёжном комплекте (28 листов): личные данные и реквизиты больше не извлекаются.
+            - Название организации в основной надписи (штампе) больше не остаётся в файле.
+            - Детектор: заголовок КАПСОМ после названия организации (строка КАПСОМ в шапке документа / на листе согласования) распознаётся как продолжение организации и маскируется.
+
+            ### Что нового в v1.0.5
+            - **Политика текста под чернилами/эмблемой — по вашему выбору:** пересекающийся текст на Windows/Linux удаляется ЦЕЛИКОМ (безопаснее; может пострадать «Главный инж. проекта:» рядом с подписью). Android по-прежнему закрывается обложкой (текст остаётся в файле).
+            - **Инициалы рядом с должностью-маркером закрашиваются** (например, после «Утвердил:», «Разраб.», «ГИП») — инициалы без фамилии маскируются, маркер должности сохраняется. «М.П.» (печать) не считается инициалами.
+            - Область чернил — точные кривые Безье (экстремумы), а не контрольные точки: меньше лишнего закрашивания.
+            - Напомним про v1.0.4: эмблемы и логотипы (изображения) удаляются/закрываются; чернильные подписи; усиленный детектор организаций/адресов/ФИО (названия филиалов и организаций без правовой формы, адреса вида «ул. Примерная, 12а», фамилия рядом с короткой датой, ГОСТ-ссылки больше не «организации»); новая галочка «Подписи и логотипы (изображения/векторная графика)».
+            - Напомним про v1.0.3: автообновление из GitHub Releases (кнопка «Проверить обновления»), диалог «Сохранить как», перетаскивание PDF пачкой (Windows), кнопка «Назад» (Android), исправления падений.
+
+            ### Установка
+            Windows: скачайте EXE и запустите.
+            Android: скачайте APK, разрешите установку из неизвестных источников, установите.
+          files: |
+            artifacts/DocumentAnonymizer-exe/DocumentAnonymizer.exe
+            artifacts/DocumentAnonymizer-apk/*.apk
