@@ -37,10 +37,26 @@ import re
 # «Якоря» блока подписи: строки углового штампа/графы утверждения
 # (Разраб., Проверил, Н.контр., ГИП, Утверждаю, Согласовано, Подп. и дата,
 # Инв. № подл., Взам. инв. №). Внешний регистр/пробелы не критичны.
-_ANCHOR_RE = re.compile(
-    r"(разраб|провер|контр|гип|утвержд|согласован|подп|взам|инв)",
-    re.IGNORECASE,
-)
+_ANCHOR_STEMS = ("разраб", "провер", "контр", "гип", "утвержд", "согласован",
+                 "подп", "взам", "инв")
+
+
+def _is_anchor_word(word) -> bool:
+    """Слово-якорь графы штампа/утверждения («Разраб.», «Н.контр.», «Подп»…).
+
+    Совпадение ищем по «ядру» слова (буквы без точек/пробелов) с ограничением
+    длины: подстрочное сравнение давало ложные якоря — «**Подп**раздел» и
+    «**инв**.номер» попадали под «подп»/«инв», создавали фиктивные зоны
+    штампа и тем самым запрещали глобальную зачистку чернил (эмблема
+    организации на титульном листе оставалась в файле).
+    """
+    core = re.sub(r"[^A-Za-zА-Яа-яЁё]", "", str(word)).lower()
+    if not core:
+        return False
+    for stem in _ANCHOR_STEMS:
+        if core.find(stem) >= 0 and len(core) <= len(stem) + 4:
+            return True
+    return False
 
 
 def _intersects(a, b):
@@ -100,7 +116,7 @@ def anchor_zones(word_rects, pad=60.0, page_w=None, page_h=None):
             # якоря — всегда мелкие слова (строки штампа)
             if w > 150.0 or h > 150.0:
                 continue
-            if _ANCHOR_RE.search(str(word)):
+            if _is_anchor_word(word):
                 hits.append((x0 - pad, y0 - pad, w + 2 * pad, h + 2 * pad))
             elif page_h is not None and _TITLE_ANCHOR_RE.search(str(word)) and y0 > 0.62 * float(page_h):
                 hits.append((x0 - _TITLE_PAD, y0 - pad, w + 2 * _TITLE_PAD, h + 2 * pad))
