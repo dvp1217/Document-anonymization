@@ -470,6 +470,10 @@ class PDFProcessor:
             if progress_callback:
                 progress_callback(pno + 1, pages)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        # Патч 1.1.1: очистка скрытых данных PDF (Author/Creator, XMP,
+        # вложения, закладки, комментарии) — иначе ФИО остаются в служебных полях.
+        from .metadata import scrub_fitz_document
+        scrub_fitz_document(doc)
         doc.save(output_path, garbage=4, deflate=True)
         doc.close()
         from .detector import summarize
@@ -692,6 +696,9 @@ class PDFProcessor:
                 progress_callback(pno + 1, pages)
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        # Патч 1.1.1: очистка метаданных и в fallback-бэкенде (pypdf).
+        from .metadata import scrub_pypdf_writer
+        scrub_pypdf_writer(writer)
         with open(output_path, "wb") as f:
             writer.write(f)
         return {
