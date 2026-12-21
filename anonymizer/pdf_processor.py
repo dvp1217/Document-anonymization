@@ -23,6 +23,70 @@ from .graphics_guard import (
 )
 
 
+def _rot_rect(rect, mat):
+    """Повернуть rect матрицей mat (raw -> display и обратно)."""
+    import pymupdf as fitz
+    p0 = fitz.Point(rect.x0, rect.y0) * mat
+    p1 = fitz.Point(rect.x1, rect.y1) * mat
+    return fitz.Rect(p0, p1).normalize()
+
+
+def _slot_h(per_hits):
+    """«Толщина» строки: медиана min(сторон) прямоугольников каждого фрагмента
+    сущности, затем максимум по фрагментам. Разрядка в логотипе даёт
+    щепки-прямоугольники, которые не должны занижать порог связности."""
+    best = 0.0
+    for hits in per_hits:
+        dims = []
+        for r in hits:
+            w, h = r.x1 - r.x0, r.y1 - r.y0
+            if w > 0 and h > 0:
+                dims.append(min(w, h))
+        if dims:
+            dims.sort()
+            best = max(best, dims[len(dims) // 2])
+    return max(best, 4.0)
+
+
+def _coherent_hits(per_hits, max_jump):
+    """Оставить только вхождения, которые образуют связную цепочку
+    (соседние строки одной многострочной сущности идут подряд).
+
+    per_hits — списки пар (rect_display, rect_raw) по фрагментам сущности.
+    Связность меряем по display-координатам (середины строк): на повёрнутых
+    страницах сырое «вертикальное» соседство не работает, и блок организации
+    (название + надпись логотипа) на титуле считался «сшитым» и целиком
+    отбрасывался. Все допустимые цепочки объединяются, чтобы не потерять
+    повторные вхождения; вхождения вне всякой цепочки отбрасываются — так
+    кандидаты, склеенные из несвязанных строк («Ахметов» + «Ведомость» из
+    таблицы), по-прежнему не вычерчиваются.
+    """
+    per_hits = [list(h) for h in per_hits if h]
+    if not per_hits:
+        return []
+    if len(per_hits) == 1:
+        return [raw for _, raw in per_hits[0]]
+    out, seen = [], set()
+
+    def rec(i, chosen):
+        if i == len(per_hits):
+            for _, raw in chosen:
+                key = (round(raw.x0, 1), round(raw.y0, 1), round(raw.x1, 1), round(raw.y1, 1))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(raw)
+            return
+        for disp, raw in per_hits[i]:
+            if chosen:
+                p = chosen[-1][0]
+                if abs((disp.y0 + disp.y1) * 0.5 - (p.y0 + p.y1) * 0.5) > max_jump:
+                    continue
+            rec(i + 1, chosen + [(disp, raw)])
+
+    rec(0, [])
+    return out
+
+
 def _entity_rects(page, seg, tp):
     """Найти прямоугольники для сущности (её исходный фрагмент из текста страницы).
 
@@ -33,40 +97,6 @@ def _entity_rects(page, seg, tp):
     """
     def norm(s):
         return re.sub(r"\s+", " ", s).strip()
-
-    def slot_h(rect_list, default=16.0):
-        hs = [r.y1 - r.y0 for r in rect_list] or [default]
-        return max(min(hs), 4.0)
-
-    def coherent_hits(per_hits, max_jump):
-        """Оставить только вхождения, которые образуют связную цепочку
-        (строки одной многострочной сущности лежат в одном текстовом блоке).
-        Все допустимые цепочки объединяются, чтобы не потерять повторные
-        вхождения; вхождения вне всякой цепочки отбрасываются."""
-        per_hits = [list(h) for h in per_hits if h]
-        if not per_hits:
-            return []
-        if len(per_hits) == 1:
-            return list(per_hits[0])
-        out, seen = [], set()
-
-        def rec(i, chosen):
-            if i == len(per_hits):
-                for r in chosen:
-                    key = (round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1))
-                    if key not in seen:
-                        seen.add(key)
-                        out.append(r)
-                return
-            for r in per_hits[i]:
-                if chosen:
-                    p = chosen[-1]
-                    if abs((r.y0 + r.y1) * 0.5 - (p.y0 + p.y1) * 0.5) > max_jump:
-                        continue
-                rec(i + 1, chosen + [r])
-
-        rec(0, [])
-        return out
 
     rects = []
     whole = norm(seg)
@@ -84,9 +114,11 @@ def _entity_rects(page, seg, tp):
         if len(part) >= 2:
             parts.append(part)
     if len(parts) > 1:
-        per = [page.search_for(p, textpage=tp) for p in parts]
-        max_jump = 4.0 * slot_h([r for hits in per for r in hits])
-        chain = coherent_hits(per, max_jump)
+        rm = page.rotation_matrix
+        per = [[(_rot_rect(r, rm), r) for r in page.search_for(p, textpage=tp)]
+               for p in parts]
+        max_jump = 4.0 * _slot_h([[d for d, _ in hits] for hits in per])
+        chain = _coherent_hits(per, max_jump)
         # ни одна строка сущности не привязывается к связному блоку →
         # кандидат «сшит» произвольно («Ахметов» + «Ведомость» из таблицы) —
         # вычерчивать нечего; чистые однострочные сущности ловятся отдельно
@@ -96,8 +128,10 @@ def _entity_rects(page, seg, tp):
         return rects
     words = [w for w in whole.split() if len(w) >= 4]
     if words:
-        per = [page.search_for(w, textpage=tp) for w in words]
-        rects = coherent_hits(per, 4.0 * slot_h([r for hits in per for r in hits]))
+        rm = page.rotation_matrix
+        per = [[(_rot_rect(r, rm), r) for r in page.search_for(w, textpage=tp)]
+               for w in words]
+        rects = _coherent_hits(per, 4.0 * _slot_h([[d for d, _ in hits] for hits in per]))
         return rects
     return rects
 
@@ -129,9 +163,13 @@ def _line_bands(page):
 
 
 def _shrink_to_line_bands(rect, lines):
-    """Разбить rect на полосы по строкам и сузить по вертикали.
+    """Разбить rect на полосы по строкам и сузить по «оси глифа».
 
     Многострочное вхождение (выделение на 2+ строки) даёт по полосе на строку.
+    Сужение — только по короткой оси полосы (верх/низ обычной строки,
+    лево/право повёрнутой): сужение по оси Y на повёрнутых страницах
+    подрезало КОНЦЫ строк, и крайние глифы (кавычки в названии организации)
+    не вырезались — оставалась одинокая «»» в файле.
     Если строк не нашлось — возвращаем rect без изменений.
     """
     import pymupdf as fitz
@@ -153,13 +191,23 @@ def _shrink_to_line_bands(rect, lines):
         # «ДЛЯ СОГЛАСОВАНИЯ»): полоса на всю высоту листа уничтожает страницу
         if slot > 2.2 * rect_h:
             continue
-        inset = min(max(0.16 * slot, 2.0), 6.0)
-        ny0, ny1 = ly0 + inset, ly1 - inset
-        if ny1 - ny0 < 2.0:
-            pad = (ly1 - ly0) * 0.25
-            ny0, ny1 = ly0 + pad, ly1 - pad
-        nx0, nx1 = max(rect.x0, lx0), min(rect.x1, lx1)
-        if nx1 - nx0 >= 1.0:
+        if (lx1 - lx0) < (ly1 - ly0):
+            # повёрнутая строка: ось глифа — X, ось текста — Y. Сужаем по X,
+            # концы строки (Y) не подрезаем — крайние глифы должны вырезаться
+            inset = min(max(0.16 * (lx1 - lx0), 2.0), 6.0, 0.2 * (rect.x1 - rect.x0))
+            nx0, nx1 = max(rect.x0, lx0 + inset), min(rect.x1, lx1 - inset)
+            ny0, ny1 = max(rect.y0, ly0), min(rect.y1, ly1)
+            if nx1 - nx0 < 2.0:
+                pad = (lx1 - lx0) * 0.25
+                nx0, nx1 = max(rect.x0, lx0 + pad), min(rect.x1, lx1 - pad)
+        else:
+            inset = min(max(0.16 * slot, 2.0), 6.0)
+            nx0, nx1 = max(rect.x0, lx0), min(rect.x1, lx1)
+            ny0, ny1 = ly0 + inset, ly1 - inset
+            if ny1 - ny0 < 2.0:
+                pad = (ly1 - ly0) * 0.25
+                ny0, ny1 = ly0 + pad, ly1 - pad
+        if nx1 - nx0 >= 1.0 and ny1 - ny0 >= 1.0:
             out.append(fitz.Rect(nx0, ny0, nx1, ny1))
     if not out:
         return [rect]
@@ -254,17 +302,42 @@ IMAGE_MAX_FRAC = 0.10
 
 
 def _signature_zones_fitz(page, pad=60.0):
-    """Зоны подписи на странице (pymupdf, display coords): кластеры якорей.
+    """Зоны подписи на странице (pymupdf, raw-координаты): кластеры якорей.
+
+    Слова get_text("words") приходят в «сырых» координатах страницы, а
+    эвристики anchor_zones (угол логотипа издателя, «нижняя треть листа»
+    для должностей утверждающего блока) задуманы в координатах ОТОБРАЖЕНИЯ.
+    На повёрнутых страницах (титулы, утверждающие блоки) смешение систем
+    давало ложные зоны и пропускало эмблему/подписи — поэтому слова
+    переводятся в display-координаты, зоны считаются там и возвращаются
+    обратно в сырые координаты (для get_drawings и redact-аннотаций).
 
     Вызывать ДО apply_redactions, иначе слово «Подпись» уже удалено.
     """
     try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    try:
         words = page.get_text("words") or []
     except Exception:
         return []
-    word_rects = [(w[0], w[1], w[2], w[3], w[4]) for w in words]
+    if not words:
+        return []
     try:
-        return anchor_zones(word_rects, pad=pad, page_w=page.rect.width, page_h=page.rect.height)
+        rm = page.rotation_matrix
+        drm = page.derotation_matrix
+        word_disp = []
+        for w in words:
+            r = _rot_rect(fitz.Rect(w[:4]), rm)
+            word_disp.append((r.x0, r.y0, r.x1, r.y1, w[4]))
+        zones_disp = anchor_zones(word_disp, pad=pad,
+                                  page_w=page.rect.width, page_h=page.rect.height)
+        zones = []
+        for (x, y, w_, h_) in zones_disp:
+            rr = _rot_rect(fitz.Rect(x, y, x + w_, y + h_), drm)
+            zones.append((rr.x0, rr.y0, rr.width, rr.height))
+        return zones
     except Exception:
         return []
 
